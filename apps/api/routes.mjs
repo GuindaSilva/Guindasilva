@@ -52,6 +52,8 @@ export async function api(req,res,url,ready){
    if(!uuid(b.equipment_id)||!['reservation','operation','maintenance'].includes(b.kind))throw err(400,'Equipamento ou tipo inválido');
    const row=await tx(async c=>{const q=await c.query("INSERT INTO fleet_blocks(equipment_id,period,kind,notes) VALUES($1,tstzrange($2,$3,'[)'),$4,$5) RETURNING id",[b.equipment_id,b.start,b.end,b.kind,str(b.notes,2000)]);await audit(c,'fleet.block',q.rows[0].id);return q.rows[0];});return send(res,201,row);
   }
+  const customerPath=p.match(/^\/api\/customers\/([0-9a-f-]+)$/i);
+  if(customerPath&&uuid(customerPath[1])&&m==='PATCH'){const b=await body(req),name=str(b.name);if(!name)throw err(400,'Nome obrigatório');const q=await pool.query('UPDATE customers SET name=$2,document=$3,email=$4,phone=$5,address=$6,notes=$7 WHERE id=$1 RETURNING *',[customerPath[1],name,str(b.document),str(b.email),str(b.phone),str(b.address,500),str(b.notes,2000)]);if(!q.rowCount)throw err(404,'Cliente não encontrado');return send(res,200,q.rows[0]);}
   if(p==='/api/customers'&&m==='GET'){const q=await pool.query('SELECT * FROM customers ORDER BY created_at DESC LIMIT 500');return send(res,200,q.rows);}
   if(p==='/api/customers'&&m==='POST'){const b=await body(req),name=str(b.name);if(!name)throw err(400,'Nome obrigatório');const row=await tx(async c=>{const q=await c.query('INSERT INTO customers(name,document,email,phone,address,notes) VALUES($1,$2,$3,$4,$5,$6) RETURNING *',[name,str(b.document),str(b.email),str(b.phone),str(b.address,500),str(b.notes,2000)]);await audit(c,'customer.create',q.rows[0].id);return q.rows[0];});return send(res,201,row);}
   if(p==='/api/quotes'&&m==='GET'){const q=await pool.query('SELECT q.*,c.name AS customer_name FROM quotes q JOIN customers c ON c.id=q.customer_id ORDER BY q.created_at DESC LIMIT 500');return send(res,200,q.rows);}
@@ -61,6 +63,8 @@ export async function api(req,res,url,ready){
   if(p==='/api/connections'&&m==='GET'){
    const [wa,mail]=await Promise.allSettled([Promise.resolve().then(()=>wakgFromEnv().session()),operationalSmtp().then(s=>s.verify())]);return send(res,200,{whatsapp:{gatewayReachable:wa.status==='fulfilled',connected:wa.status==='fulfilled'&&String(wa.value?.data?.status).toUpperCase()==='CONNECTED'},email:{smtpVerified:mail.status==='fulfilled'},ai:false});
   }
+  if(p==='/api/whatsapp/messages'&&m==='GET'){try{return send(res,200,await wakgFromEnv().messages(String(url.searchParams.get('phone')||'')));}catch{throw err(503,'Não foi possível obter mensagens');}}
+  if(p==='/api/whatsapp/send'&&m==='POST'){const b=await body(req),phone=str(b.phone,20),message=str(b.message,4000);if(!message||!/^55[1-9]\\d{9,10}$/.test(phone))throw err(400,'Telefone ou mensagem inválida');try{await wakgFromEnv().sendText(phone,message);return send(res,200,{accepted:true});}catch{throw err(503,'WhatsApp não confirmou o envio');}}
   if(p==='/api/whatsapp/chats'&&m==='GET'){try{return send(res,200,await wakgFromEnv().chats());}catch{throw err(503,'WhatsApp indisponível');}}
   const quoteAction=p.match(/^\/api\/quotes\/([0-9a-f-]+)\/(pdf|send|dispatch)$/i);
   if(quoteAction&&uuid(quoteAction[1])){
