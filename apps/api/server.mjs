@@ -18,11 +18,11 @@ const routes=new Map([
 http.createServer(async(req,res)=>{
  res.setHeader('X-Content-Type-Options','nosniff');
  res.setHeader('Cache-Control','no-store');
- res.setHeader('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+ res.setHeader('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
  const url=new URL(req.url,'http://localhost');
  if(url.pathname.startsWith('/api/'))return api(req,res,url,ready);
  if(req.method!=='GET'){res.writeHead(405,{'Allow':'GET'});res.end();return;}
- if(req.url==='/health'){res.setHeader('Content-Type','application/json');res.end(JSON.stringify({ok:true,service:'guindasilva-api',stage:'preview',database:ready,integrations:false}));return;}
+ if(req.url==='/health'){res.setHeader('Content-Type','application/json');res.end(JSON.stringify({ok:true,service:'guindasilva-api',stage:'operational',database:ready,realSendEnabled:process.env.ENABLE_REAL_SEND==='true'}));return;}
  const entry=routes.get(req.url);
  if(!entry){res.writeHead(404);res.end('Not found');return;}
  try{const data=await readFile(new URL(entry[0],import.meta.url));res.setHeader('Content-Type',entry[1]);res.end(data);}catch{res.writeHead(500);res.end('Internal error');}
