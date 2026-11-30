@@ -1,0 +1,11 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {availableEquipment} from '../apps/api/domain/fleet.mjs';
+import {planDispatch,retryable} from '../apps/api/domain/quote-dispatch.mjs';
+const q={category:'hydraulic',start:'2026-12-01T08:00:00-03:00',end:'2026-12-01T10:00:00-03:00'};
+const equipment=[{id:'a',name:'A',category:'hydraulic',active:true,ai_visible:true,plate:'SECRET',public_media:[{url:'public',public_visible:true},{url:'private',public_visible:false}]},{id:'b',category:'hydraulic',active:true,ai_visible:false},{id:'c',category:'hydraulic',active:true,ai_visible:true}];
+test('excludes conflict and restricted equipment; strips private fields',()=>{const found=availableEquipment(equipment,[{equipment_id:'c',start:q.start,end:q.end}],q);assert.deepEqual(found.map(x=>x.id),['a']);assert.equal(found[0].plate,undefined);assert.deepEqual(found[0].public_media.map(m=>m.url),['public']);});
+test('adjacent intervals do not conflict',()=>assert.equal(availableEquipment(equipment,[{equipment_id:'c',start:'2026-12-01T07:00:00-03:00',end:q.start}],q).length,2));
+test('rejects invalid period',()=>assert.throws(()=>availableEquipment(equipment,[],{...q,end:q.start})));
+test('quote plans both channels with one revision',()=>{const p=planDispatch({quoteId:'1',revision:'2',documentKey:'pdf',email:'a@example.test',phone:'(15) 99999-0000'});assert.equal(p.jobs.length,2);assert.equal(p.jobs[1].recipient,'5515999990000');assert.equal(p.issues.length,0);});
+test('invalid channel isolated, no duplicate accepted or unknown retry',()=>{const p=planDispatch({quoteId:'1',revision:'2',documentKey:'pdf',email:'invalid',phone:'(15) 99999-0000'});assert.equal(p.jobs.length,1);assert.equal(p.issues[0].channel,'email');assert.equal(retryable({state:'failed'}),true);assert.equal(retryable({state:'accepted'}),false);assert.equal(retryable({state:'unknown'}),false);});
