@@ -1,0 +1,39 @@
+name: Build WA-AKG runtime
+on:
+  push:
+    paths:
+      - '.github/workflows/wakg-runtime.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: wakg-runtime-v1-7-1
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Compile pinned WA-AKG upstream in matching runtime image
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/wakg-build"
+          git init -q "$RUNNER_TEMP/wakg-build/src"
+          git -C "$RUNNER_TEMP/wakg-build/src" remote add origin https://github.com/mrifqidaffaaditya/WA-AKG.git
+          git -C "$RUNNER_TEMP/wakg-build/src" fetch --depth 1 origin e8dc2a902d65d6a9434565fcf3d12c0c5f2c6932
+          git -C "$RUNNER_TEMP/wakg-build/src" checkout -q FETCH_HEAD
+          docker run --rm -v "$RUNNER_TEMP/wakg-build:/work" -w /work/src \
+            -e NEXT_TELEMETRY_DISABLED=1 -e NODE_ENV=production \
+            -e DATABASE_URL=mysql://build_user:build_pass@localhost:3306/wa_akg \
+            -e AUTH_SECRET=build_only_placeholder_never_used_at_runtime \
+            -e NEXTAUTH_SECRET=build_only_placeholder_never_used_at_runtime \
+            node:26-bookworm sh -ec 'npm ci --include=dev --legacy-peer-deps --no-audit --no-fund; npx prisma generate; npm run build; rm -rf .next/cache; tar --exclude=.git -czf /work/wakg-runtime.tar.gz .'
+          cd "$RUNNER_TEMP/wakg-build"
+          sha256sum wakg-runtime.tar.gz > wakg-runtime.sha256
+      - name: Publish public software artifact without production credentials
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd "$RUNNER_TEMP/wakg-build"
+          gh release create wakg-runtime-v1.7.1 wakg-runtime.tar.gz wakg-runtime.sha256 --title "WA-AKG runtime v1.7.1" --notes "Prebuilt upstream e8dc2a902d65d6a9434565fcf3d12c0c5f2c6932. MIT license included. No production credentials."
