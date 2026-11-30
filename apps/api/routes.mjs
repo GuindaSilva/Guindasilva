@@ -1,5 +1,5 @@
 import {wakgFromEnv} from './integrations/wakg.mjs';
-import {createSmtp} from './integrations/smtp.mjs';
+import {operationalSmtp,configureEmail} from './integrations/config.mjs';
 import {quotePdf} from './domain/quote-pdf.mjs';
 import {planDispatch} from './domain/quote-dispatch.mjs';
 import {timingSafeEqual,createHash,randomBytes} from 'node:crypto';
@@ -31,6 +31,8 @@ export async function api(req,res,url,ready){
   }
   if(!ready)throw err(503,'Banco indisponível');
   const key=auth(req);
+  if(p==='/api/me'&&m==='GET')return send(res,200,{ok:true});
+  if(p==='/api/connections/email'&&m==='POST'){const b=await body(req);try{await configureEmail(b);return send(res,200,{ok:true});}catch{throw err(400,'Não foi possível autenticar o SMTP. Confira provedor, e-mail e senha de aplicativo.');}}
   if(p==='/api/logout'&&m==='POST'){sessions.delete(key);res.setHeader('Set-Cookie','gs_session=; Path=/api; HttpOnly; Secure; SameSite=Strict; Max-Age=0');return send(res,200,{ok:true});}
   if(p==='/api/fleet'&&m==='GET'){const q=await pool.query('SELECT * FROM fleet_equipment ORDER BY created_at DESC LIMIT 500');return send(res,200,q.rows);}
   if(p==='/api/fleet'&&m==='POST'){
@@ -57,7 +59,7 @@ export async function api(req,res,url,ready){
   if(p==='/api/whatsapp/connect'&&m==='POST'){try{const wa=wakgFromEnv();let session;try{session=await wa.session();}catch(e){if(e.status!==404)throw e;session=await wa.createSession();}if(String(session?.data?.status).toUpperCase()!=='CONNECTED')await wa.start();return send(res,200,{ok:true});}catch{throw err(503,'Gateway indisponível ou sessão não iniciada');}}
   if(p==='/api/whatsapp/qr'&&m==='GET'){try{const wa=wakgFromEnv();const session=await wa.session();if(String(session?.data?.status).toUpperCase()==='CONNECTED')return send(res,200,{connected:true});const result=await wa.qr();const image=result?.data?.base64;return send(res,200,{connected:false,image:typeof image==='string'&&/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(image)?image:null});}catch{throw err(503,'QR ainda indisponível');}}
   if(p==='/api/connections'&&m==='GET'){
-   const [wa,mail]=await Promise.allSettled([Promise.resolve().then(()=>wakgFromEnv().session()),createSmtp().then(s=>s.verify())]);return send(res,200,{whatsapp:{gatewayReachable:wa.status==='fulfilled',connected:wa.status==='fulfilled'&&String(wa.value?.data?.status).toUpperCase()==='CONNECTED'},email:{smtpVerified:mail.status==='fulfilled'},ai:false});
+   const [wa,mail]=await Promise.allSettled([Promise.resolve().then(()=>wakgFromEnv().session()),operationalSmtp().then(s=>s.verify())]);return send(res,200,{whatsapp:{gatewayReachable:wa.status==='fulfilled',connected:wa.status==='fulfilled'&&String(wa.value?.data?.status).toUpperCase()==='CONNECTED'},email:{smtpVerified:mail.status==='fulfilled'},ai:false});
   }
   if(p==='/api/whatsapp/chats'&&m==='GET'){try{return send(res,200,await wakgFromEnv().chats());}catch{throw err(503,'WhatsApp indisponível');}}
   const quoteAction=p.match(/^\/api\/quotes\/([0-9a-f-]+)\/(pdf|send|dispatch)$/i);
@@ -73,7 +75,7 @@ export async function api(req,res,url,ready){
     const {jobs,issues}=planDispatch({quoteId:q.id,revision:String(q.revision),documentKey:'quote:'+q.id+':'+q.revision,email:q.customer_email,phone:q.customer_phone});
     if(issues.length)return send(res,400,{error:'Preencha os dois destinatários válidos',issues});
     const pdf=await quotePdf(q),filename='orcamento-'+q.number+'.pdf',message='Segue o orçamento solicitado. Equipe comercial Guindasilva.';
-    const wa=wakgFromEnv(),smtp=await createSmtp();
+    const wa=wakgFromEnv(),smtp=await operationalSmtp();const session=await wa.session();if(String(session?.data?.status).toUpperCase()!=='CONNECTED')throw err(503,'WhatsApp não pareado');try{await smtp.verify();}catch{throw err(503,'SMTP não autenticado');}
     // Claim both channels together. No automatic resend after uncertain provider outcome.
     const claimed=await tx(async c=>{await c.query('SELECT id FROM quotes WHERE id=$1 FOR UPDATE',[q.id]);const existing=await c.query('SELECT channel,state FROM quote_dispatch WHERE quote_id=$1 AND revision=$2',[q.id,String(q.revision)]);if(existing.rowCount)return [];
     const out=[];for(const j of jobs){const inserted=await c.query("INSERT INTO quote_dispatch(quote_id,revision,channel,recipient,document_key,state,attempts) VALUES($1,$2,$3,$4,$5,'processing',1) RETURNING id,channel,recipient",[j.quote_id,j.revision,j.channel,j.recipient,j.document_key]);out.push(inserted.rows[0]);}await audit(c,'quote.dispatch.request',q.id);return out;});
