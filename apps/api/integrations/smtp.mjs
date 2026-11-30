@@ -1,5 +1,5 @@
-export async function createSmtp(){
- const {SMTP_HOST:host,SMTP_PORT,SMTP_USER:user,SMTP_PASSWORD:pass,SMTP_FROM:from}=process.env;
+export async function createSmtp(config=process.env){
+ const {SMTP_HOST:host,SMTP_PORT,SMTP_USER:user,SMTP_PASSWORD:pass,SMTP_FROM:from}=config;
  const port=Number(SMTP_PORT||587);
  if(!host||!user||!pass||!from||![465,587].includes(port))throw Error('SMTP não configurado');
  const {default:nodemailer}=await import('nodemailer');
