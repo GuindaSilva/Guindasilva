@@ -1,0 +1,12 @@
+{
+  "name": "guindasilva",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node apps/api/server.mjs",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
