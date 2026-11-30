@@ -1,3 +1,7 @@
+import {wakgFromEnv} from './integrations/wakg.mjs';
+import {createSmtp} from './integrations/smtp.mjs';
+import {quotePdf} from './domain/quote-pdf.mjs';
+import {planDispatch} from './domain/quote-dispatch.mjs';
 import {timingSafeEqual,createHash,randomBytes} from 'node:crypto';
 import {pool} from './db.mjs';
 import {interval} from './domain/fleet.mjs';
@@ -50,6 +54,33 @@ export async function api(req,res,url,ready){
   if(p==='/api/customers'&&m==='POST'){const b=await body(req),name=str(b.name);if(!name)throw err(400,'Nome obrigatório');const row=await tx(async c=>{const q=await c.query('INSERT INTO customers(name,document,email,phone,address,notes) VALUES($1,$2,$3,$4,$5,$6) RETURNING *',[name,str(b.document),str(b.email),str(b.phone),str(b.address,500),str(b.notes,2000)]);await audit(c,'customer.create',q.rows[0].id);return q.rows[0];});return send(res,201,row);}
   if(p==='/api/quotes'&&m==='GET'){const q=await pool.query('SELECT q.*,c.name AS customer_name FROM quotes q JOIN customers c ON c.id=q.customer_id ORDER BY q.created_at DESC LIMIT 500');return send(res,200,q.rows);}
   if(p==='/api/quotes'&&m==='POST'){const b=await body(req);if(!uuid(b.customer_id)||!Array.isArray(b.items)||!b.items.length||b.items.length>100)throw err(400,'Cliente e itens obrigatórios');const items=b.items.map(i=>{const description=str(i.description,500),quantity=Number(i.quantity),unit_cents=Number(i.unit_cents);if(!description||!Number.isSafeInteger(quantity)||quantity<1||quantity>10000||!Number.isSafeInteger(unit_cents)||unit_cents<0||unit_cents>1000000000)throw err(400,'Item inválido');return{description,quantity,unit_cents};});const total=items.reduce((s,i)=>s+i.quantity*i.unit_cents,0);const row=await tx(async c=>{const q=await c.query('INSERT INTO quotes(customer_id,items,total_cents) VALUES($1,$2,$3) RETURNING *',[b.customer_id,JSON.stringify(items),total]);await audit(c,'quote.create',q.rows[0].id);return q.rows[0];});return send(res,201,row);}
+  if(p==='/api/connections'&&m==='GET'){
+   const [wa,mail]=await Promise.allSettled([Promise.resolve().then(()=>wakgFromEnv().sessions()),createSmtp().then(s=>s.verify())]);return send(res,200,{whatsapp:{gatewayReachable:wa.status==='fulfilled'},email:{smtpVerified:mail.status==='fulfilled'},ai:false});
+  }
+  if(p==='/api/whatsapp/chats'&&m==='GET'){try{return send(res,200,await wakgFromEnv().chats());}catch{throw err(503,'WhatsApp indisponível');}}
+  const quoteAction=p.match(/^\/api\/quotes\/([0-9a-f-]+)\/(pdf|send|dispatch)$/i);
+  if(quoteAction&&uuid(quoteAction[1])){
+   const quoteId=quoteAction[1],action=quoteAction[2];
+   const result=await pool.query('SELECT q.*,c.name AS customer_name,c.email AS customer_email,c.phone AS customer_phone FROM quotes q JOIN customers c ON c.id=q.customer_id WHERE q.id=$1',[quoteId]);
+   const q=result.rows[0];if(!q)throw err(404,'Orçamento não encontrado');
+   if(action==='pdf'&&m==='GET'){const pdf=await quotePdf(q);res.writeHead(200,{'Content-Type':'application/pdf','Content-Disposition':'attachment; filename="orcamento-'+q.number+'.pdf"'});return res.end(pdf);}
+   if(action==='dispatch'&&m==='GET'){const list=await pool.query('SELECT channel,state,attempts,updated_at FROM quote_dispatch WHERE quote_id=$1 AND revision=$2 ORDER BY channel',[q.id,String(q.revision)]);return send(res,200,list.rows);}
+   if(action==='send'&&m==='POST'){
+    const request=await body(req);if(request.confirm!==true)throw err(400,'Confirme o envio aos contatos do cliente');
+    if(process.env.ENABLE_REAL_SEND!=='true')throw err(503,'Envio real desativado; configure e valide os canais');
+    const {jobs,issues}=planDispatch({quoteId:q.id,revision:String(q.revision),documentKey:'quote:'+q.id+':'+q.revision,email:q.customer_email,phone:q.customer_phone});
+    if(issues.length)return send(res,400,{error:'Preencha os dois destinatários válidos',issues});
+    const pdf=await quotePdf(q),filename='orcamento-'+q.number+'.pdf',message='Segue o orçamento solicitado. Equipe comercial Guindasilva.';
+    const wa=wakgFromEnv(),smtp=await createSmtp();
+    // Claim both channels together. No automatic resend after uncertain provider outcome.
+    const claimed=await tx(async c=>{await c.query('SELECT id FROM quotes WHERE id=$1 FOR UPDATE',[q.id]);const existing=await c.query('SELECT channel,state FROM quote_dispatch WHERE quote_id=$1 AND revision=$2',[q.id,String(q.revision)]);if(existing.rowCount)return [];
+    const out=[];for(const j of jobs){const inserted=await c.query("INSERT INTO quote_dispatch(quote_id,revision,channel,recipient,document_key,state,attempts) VALUES($1,$2,$3,$4,$5,'processing',1) RETURNING id,channel,recipient",[j.quote_id,j.revision,j.channel,j.recipient,j.document_key]);out.push(inserted.rows[0]);}await audit(c,'quote.dispatch.request',q.id);return out;});
+    if(!claimed.length){const old=await pool.query('SELECT channel,state FROM quote_dispatch WHERE quote_id=$1 AND revision=$2',[q.id,String(q.revision)]);return send(res,409,{error:'Envio já registrado; confira os canais antes de qualquer reenvio',channels:old.rows});}
+    const channels=await Promise.all(claimed.map(async j=>{let state='unknown',providerId=null;try{const r=j.channel==='whatsapp'?await wa.sendPdf(j.recipient,pdf,filename,message):await smtp.sendPdf(j.recipient,pdf,filename,'Orçamento Guindasilva nº '+q.number,message);state='accepted';providerId=j.channel==='whatsapp'?r.data?.key?.id||null:r.messageId||null;}catch(e){if(j.channel==='whatsapp'&&[400,401,403,404,503].includes(e.status))state='failed';}
+    await pool.query('UPDATE quote_dispatch SET state=$2,provider_id=$3,updated_at=now() WHERE id=$1',[j.id,state,providerId]);return {channel:j.channel,state};}));
+    if(channels.every(x=>x.state==='accepted'))await pool.query("UPDATE quotes SET status='sent' WHERE id=$1 AND status='draft'",[q.id]);return send(res,200,{channels});
+   }
+  }
   return send(res,404,{error:'Rota não encontrada'});
  }catch(e){if(e.code==='23P01')return send(res,409,{error:'Equipamento já reservado ou bloqueado neste período'});if(e.code==='23505')return send(res,409,{error:'Registro duplicado'});if(e.code==='23503')return send(res,400,{error:'Registro relacionado não encontrado'});if(!e.status)console.error('API error',e.code||'internal');return send(res,e.status||500,{error:e.status?e.message:'Erro interno'});}
 }
