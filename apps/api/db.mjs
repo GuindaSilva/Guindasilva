@@ -1,0 +1,22 @@
+import pg from 'pg';
+import {readFile} from 'node:fs/promises';
+const {Pool}=pg;
+export const pool=process.env.DATABASE_URL?new Pool({connectionString:process.env.DATABASE_URL,max:5,connectionTimeoutMillis:5000}):null;
+if(pool)pool.on('error',()=>console.error('PostgreSQL pool error'));
+export async function migrate(){
+ if(!pool)return false;
+ const c=await pool.connect();
+ try {
+  await c.query('BEGIN');
+  await c.query('SELECT pg_advisory_xact_lock(172311)');
+  await c.query('CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())');
+  for(const name of ['001_fleet.sql','002_quote_dispatch.sql','003_commercial.sql']){
+   const done=await c.query('SELECT name FROM schema_migrations WHERE name=$1',[name]);
+   if(done.rowCount)continue;
+   const sql=(await readFile(new URL('../../db/'+name,import.meta.url),'utf8')).replace(/^BEGIN;\s*$/gm,'').replace(/^COMMIT;\s*$/gm,'');
+   await c.query(sql);
+   await c.query('INSERT INTO schema_migrations(name) VALUES($1)',[name]);
+  }
+  await c.query('COMMIT');return true;
+ }catch(e){await c.query('ROLLBACK');throw e;}finally{c.release();}
+}
