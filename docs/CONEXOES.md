@@ -1,0 +1,4 @@
+# Conexões de produção (sem IA)
+WA-AKG: documentação https://github.com/mrifqidaffaaditya/WA-AKG/blob/main/docs/API_DOCUMENTATION.md. Adaptador de sessão, histórico, texto e PDF por multipart criado; SMTP com TLS e anexo binário. Não usar credenciais do projeto Pesmetal nem de outras empresas.
+Configure WAKG_URL, WAKG_API_KEY, WAKG_SESSION, SMTP_HOST, SMTP_PORT (465 ou 587), SMTP_USER, SMTP_PASSWORD, SMTP_FROM na Railway, nunca no GitHub. Use sessão e caixa postal exclusivas da Guindasilva. Preferir WhatsApp Business oficial se houver requisito de conformidade: WA-AKG por Baileys é integração não oficial.
+Antes de liberar: confirmar autenticação, permissões, banco, recebimento de mensagens, envio de PDF de teste pelos dois canais, idempotência persistente, webhook assinado conforme versão instalada e status de entrega. Não expor nenhum endpoint de envio sem autenticação. Não usar o ambiente público de demonstração para dados reais.
