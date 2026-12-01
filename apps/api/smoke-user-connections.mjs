@@ -132,6 +132,18 @@ try{
  const qlist=await request('/api/sales-quotes','GET',undefined,c1);assert.equal((await qlist.json()).quotes.find(x=>x.id===qf.id).status,'paid');
  const privateFin=await request('/api/finance','GET',undefined,c2);assert.equal((await privateFin.json()).entries.length,0);
  console.log('Finance ledger smoke passed: manual income/expense, category validation, dated quote payment, single receipt, status sync, owner isolation.');
+ const manualReservation={id:'range-reservation-test',equipment:'test-fleet',start:'2026-12-16',end:'2026-12-24',kind:'Reserva',customer:{id:'customer-test',name:'Cliente de teste',phone:'15999990000'}};
+ assert.equal((await request('/api/rental-flow/blocks','POST',manualReservation,c1)).status,200);
+ const savedRange=(await (await request('/api/rental-flow/blocks','GET',undefined,c1)).json()).blocks.find(b=>b.id===manualReservation.id);assert.equal(savedRange.customer_name,'Cliente de teste');assert.equal(savedRange.start,'2026-12-16');assert.equal(savedRange.end,'2026-12-24');
+ const conflict=await request('/api/rental-flow/blocks','POST',{...manualReservation,id:'overlap-reservation',start:'2026-12-23',end:'2026-12-25'},c1);assert.equal(conflict.status,409);
+ const quoteForReservation=await request('/api/sales-quotes','POST',{...equipQuote,rentalStart:'2026-12-24',rentalEnd:'2026-12-27',items:[{...equipQuote.items[0],unit_cents:200000,quantity:1}]},c1);assert.equal(quoteForReservation.status,200);const qrsv=await quoteForReservation.json();
+ const reserveReq={quote_id:qrsv.id,revision:qrsv.revision,equipment:['test-fleet']};
+ assert.equal((await request('/api/rental-flow/reserve-quote','POST',reserveReq,c2)).status,404);
+ assert.equal((await request('/api/rental-flow/reserve-quote','POST',{...reserveReq,equipment:['test-fleet','test-fleet']},c1)).status,400);
+ const reserved=await request('/api/rental-flow/reserve-quote','POST',reserveReq,c1);assert.equal(reserved.status,200);assert.equal((await reserved.json()).days,4);
+ assert.equal((await request('/api/rental-flow/reserve-quote','POST',reserveReq,c1)).status,409);
+ const quoteBlocks=(await (await request('/api/rental-flow/blocks','GET',undefined,c1)).json()).blocks.filter(b=>b.quote_id===qrsv.id);assert.equal(quoteBlocks.length,1);assert.equal(quoteBlocks[0].customer_name,qrsv.client.name);assert.equal(quoteBlocks[0].end,'2026-12-28');
+ console.log('Reservation smoke passed: cross-week dates, customer, overlap protection, quote link, owner isolation and duplicate prevention.');
  const noauth=await request('/api/user-connections');assert.equal(noauth.status,401);
  const remove=await request('/api/user-connections/email/'+ids[0]+'/remove','POST',{},c1);assert.equal(remove.status,200);
  const q=await pool.query('SELECT id FROM gs_connections WHERE id=ANY($1::text[])',[ids]);assert.deepEqual(q.rows.map(x=>x.id),[ids[1]]);
