@@ -1,0 +1,1 @@
+CREATE TABLE gs_chat_metadata(owner_id text NOT NULL,connection_id text NOT NULL REFERENCES gs_connections(id) ON DELETE CASCADE,jid text NOT NULL,alias text,assigned boolean NOT NULL DEFAULT false,PRIMARY KEY(owner_id,connection_id,jid));
