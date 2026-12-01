@@ -106,6 +106,14 @@ try{
  const paidDelete=await request('/api/sales-quotes/'+paymentQuote.id+'/delete','POST',{},c1);assert.equal(paidDelete.status,409);
  await pool.query('DELETE FROM gs_connections WHERE id=$1',[paymentConn]);
  console.log('Quote payments smoke passed: conversation history, paid status, financial receipt, duplicate prevention, owner isolation, immutable paid quote.');
+ const seeded=await request('/api/fleet-rates','POST',{seed_demo:true},c1);assert.equal(seeded.status,200);
+ const demoRates=await request('/api/fleet-rates','GET',undefined,c1);const demoList=(await demoRates.json()).rates.filter(x=>x.is_demo);assert.equal(demoList.length,20);
+ const sample=demoList.find(x=>x.equipment_id==='g1');assert.equal(Number(sample.unit_cents),150000);
+ const demoQuoteRes=await request('/api/sales-quotes','POST',{...example,rentalStart:'2026-12-01',rentalEnd:'2026-12-10',discountType:'',discount:0,items:[{equipment_id:sample.equipment_id,description:sample.name,unit:sample.unit,unit_cents:Number(sample.unit_cents),quantity:3}]},c1);assert.equal(demoQuoteRes.status,200);const demoQuote=await demoQuoteRes.json();assert.equal(demoQuote.is_demo,true);assert.equal(demoQuote.total,45000);
+ const blockedDemo=await request('/api/sales-quotes/'+demoQuote.id+'/send','POST',{confirm:true,revision:demoQuote.revision},c1);assert.equal(blockedDemo.status,409);
+ const demoPaid=await request('/api/sales-quotes/'+demoQuote.id+'/pay','POST',{confirm:true,revision:demoQuote.revision},c1);assert.equal(demoPaid.status,200);
+ const demoReceipts=await request('/api/sales-quotes/receipts','GET',undefined,c1);assert.equal((await demoReceipts.json()).receipts.filter(x=>x.is_demo).length,1);
+ console.log('Demo catalog smoke passed: 20 rates, 3 x 10 days, real send blocked, demo payment separated.');
  const noauth=await request('/api/user-connections');assert.equal(noauth.status,401);
  const remove=await request('/api/user-connections/email/'+ids[0]+'/remove','POST',{},c1);assert.equal(remove.status,200);
  const q=await pool.query('SELECT id FROM gs_connections WHERE id=ANY($1::text[])',[ids]);assert.deepEqual(q.rows.map(x=>x.id),[ids[1]]);
