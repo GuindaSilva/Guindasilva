@@ -1,3 +1,4 @@
+import {createGoogleMail} from './google-mail.mjs';
 import {createCipheriv,createDecipheriv,createHash,randomBytes} from 'node:crypto';
 import {pool} from '../db.mjs';
 import {createSmtp} from './smtp.mjs';
@@ -20,4 +21,4 @@ export async function validateEmailConfig(body){
 }
 export function openConfig(payload){const [iv,tag,data]=payload.split('.').map(v=>Buffer.from(v,'base64'));const decipher=createDecipheriv('aes-256-gcm',key(),iv);decipher.setAuthTag(tag);return JSON.parse(Buffer.concat([decipher.update(data),decipher.final()]).toString('utf8'));}
 export async function configureEmail(body){const config=await validateEmailConfig(body);const payload=sealConfig(config);await pool.query("INSERT INTO integration_settings(name,payload) VALUES('smtp',$1) ON CONFLICT(name) DO UPDATE SET payload=EXCLUDED.payload,updated_at=now()",[payload]);await pool.query("INSERT INTO gs_connections(id,owner_id,kind,name,payload,address,provider) VALUES('legacy-email','admin','email','E-mail comercial',$1,$2,$3) ON CONFLICT(id) DO UPDATE SET payload=EXCLUDED.payload,address=EXCLUDED.address,provider=EXCLUDED.provider,enabled=true",[payload,config.from||config.SMTP_FROM,config.provider||'smtp']);}
-export async function operationalSmtp(){const q=await pool.query("SELECT payload FROM gs_connections WHERE owner_id='admin' AND kind='email' AND enabled AND payload IS NOT NULL ORDER BY (id='legacy-email') DESC,created_at LIMIT 1");if(!q.rowCount)throw Error('Nenhum remetente conectado');const config=openConfig(q.rows[0].payload);return config.provider==='resend'?createResend(config):createSmtp(config);}
+export async function operationalSmtp(){const q=await pool.query("SELECT payload FROM gs_connections WHERE owner_id='admin' AND kind='email' AND enabled AND payload IS NOT NULL ORDER BY (id='legacy-email') DESC,created_at LIMIT 1");if(!q.rowCount)throw Error('Nenhum remetente conectado');const config=openConfig(q.rows[0].payload);return config.provider==='google'?createGoogleMail(config):config.provider==='resend'?createResend(config):createSmtp(config);}
