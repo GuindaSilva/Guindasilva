@@ -1,3 +1,4 @@
+import {isDeepStrictEqual} from 'node:util';
 import {pool} from '../db.mjs';
 import {normalizeSalesQuote,salesQuoteRow} from '../domain/sales-quote.mjs';
 import {quotePdf} from '../domain/quote-pdf.mjs';
@@ -12,7 +13,7 @@ export async function salesQuoteRoute({p,m,owner,readBody}){
  if(p==='/api/sales-quotes'&&m==='POST'){const b=normalizeSalesQuote(await readBody());const q=await pool.query('INSERT INTO gs_sales_quotes(owner_id,payload,total_cents) VALUES($1,$2,$3) RETURNING *',[owner,JSON.stringify(b),b.total_cents]);return salesQuoteRow(q.rows[0]);}
  const match=p.match(/^\/api\/sales-quotes\/([0-9a-f-]{36})(?:\/(pdf|send|duplicate|delete|dispatch))?$/);if(!match)return null;
  const [,id,action]=match,row=await owned(owner,id);
- if(!action&&m==='POST'){const raw=await readBody(),b=normalizeSalesQuote(raw);if(raw.revision!==row.revision)throw err(409,'Orçamento atualizado em outra sessão. Abra novamente.');const q=await pool.query('UPDATE gs_sales_quotes SET payload=$3,total_cents=$4,revision=revision+1,updated_at=now() WHERE owner_id=$1 AND id=$2 AND revision=$5 AND deleted_at IS NULL RETURNING *',[owner,id,JSON.stringify(b),b.total_cents,row.revision]);if(!q.rowCount)throw err(409,'Orçamento alterado. Abra novamente.');return salesQuoteRow(q.rows[0]);}
+ if(!action&&m==='POST'){const raw=await readBody(),b=normalizeSalesQuote(raw);if(raw.revision!==row.revision)throw err(409,'Orçamento atualizado em outra sessão. Abra novamente.');if(isDeepStrictEqual({...row.payload,status:'draft'},b))return salesQuoteRow(row);const q=await pool.query('UPDATE gs_sales_quotes SET payload=$3,total_cents=$4,revision=revision+1,updated_at=now() WHERE owner_id=$1 AND id=$2 AND revision=$5 AND deleted_at IS NULL RETURNING *',[owner,id,JSON.stringify(b),b.total_cents,row.revision]);if(!q.rowCount)throw err(409,'Orçamento alterado. Abra novamente.');return salesQuoteRow(q.rows[0]);}
  if(action==='duplicate'&&m==='POST'){const b={...row.payload,status:'draft'};const q=await pool.query('INSERT INTO gs_sales_quotes(owner_id,payload,total_cents) VALUES($1,$2,$3) RETURNING *',[owner,JSON.stringify(b),row.total_cents]);return salesQuoteRow(q.rows[0]);}
  if(action==='delete'&&m==='POST'){await pool.query('UPDATE gs_sales_quotes SET deleted_at=now() WHERE owner_id=$1 AND id=$2',[owner,id]);return {ok:true};}
  if(action==='pdf'&&m==='GET')return {pdf:await pdfFor(row),filename:'orcamento-'+row.number+'.pdf'};
