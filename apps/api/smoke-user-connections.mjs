@@ -59,6 +59,17 @@ try{
  const fourQuote=await request('/api/sales-quotes','POST',{...equipQuote,rentalStart:av.start,rentalEnd:av.end,items:[{...equipQuote.items[0],unit_cents:200000,quantity:4}]},c1);assert.equal(fourQuote.status,200);const four=await fourQuote.json();
  const booking=await request('/api/rental-flow/blocks','POST',{id:'test-block',equipment:'test-fleet',start:'2026-12-05',end:'2026-12-06',kind:'Reserva'},c1);assert.equal(booking.status,200);
  const blockedRental=await request('/api/rental-flow/availability','POST',av,c1);assert.equal((await blockedRental.json()).count,3);
+ const {rentalAvailability}=await import('./domain/rental-route.mjs');
+ const pilotBefore=await rentalAvailability(owners[0],av,{pilot:true});assert.equal(pilotBefore.count,3);
+ await pool.query("INSERT INTO gs_fleet_rates(owner_id,equipment_id,name,category,unit,unit_cents,active,is_demo) VALUES($1,'test-pilot-only','Pilot test unit',$2,'Diária',NULL,true,true)",[owners[0],av.category]);
+ const pilotAfter=await rentalAvailability(owners[0],av,{pilot:true});assert.equal(pilotAfter.count,4);
+ const commercialAfter=await rentalAvailability(owners[0],av);assert.equal(commercialAfter.count,3);
+ await pool.query("INSERT INTO gs_rental_blocks(owner_id,id,equipment_id,start_date,end_date,kind) VALUES($1,'test-pilot-block','test-pilot-only',$2::date,$3::date+1,'Manutenção')",[owners[0],av.start,av.end]);
+ assert.equal((await rentalAvailability(owners[0],av,{pilot:true})).count,3);
+ await pool.query("DELETE FROM gs_rental_blocks WHERE owner_id=$1 AND id='test-pilot-block'",[owners[0]]);
+ await pool.query("DELETE FROM gs_fleet_rates WHERE owner_id=$1 AND equipment_id='test-pilot-only'",[owners[0]]);
+ const masterProbe=await rentalAvailability('admin',{category:'Articulado',start:'2026-12-06',end:'2026-12-07'},{pilot:true});console.log('Pilot articulated availability 06–07 Dec 2026: '+JSON.stringify({confirmed:masterProbe.confirmed,count:masterProbe.count}));
+ console.log('Pilot fleet smoke passed: stored demo units, blocks, real inventory isolation.');
  const staleQuote=await request('/api/sales-quotes/'+four.id+'/send','POST',{auto:true,revision:four.revision,confirm:true},c1);assert.equal(staleQuote.status,409);
  const tooMany=await request('/api/sales-quotes','POST',{...equipQuote,rentalStart:av.start,rentalEnd:av.end,items:[{...equipQuote.items[0],unit_cents:200000,quantity:2},{...equipQuote.items[0],unit_cents:200000,quantity:2}]},c1);assert.equal(tooMany.status,409);
  const otherRental=await request('/api/rental-flow/availability','POST',av,c2);assert.equal((await otherRental.json()).confirmed,false);
