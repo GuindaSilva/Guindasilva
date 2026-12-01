@@ -65,6 +65,25 @@ try{
  const otherState=await request('/api/rental-flow/request'+query,'GET',undefined,c2);assert.equal((await otherState.json()).request,null);
  const unsigned=await request('/api/rental-webhook','POST',{sessionId:'test'});assert.equal(unsigned.status,401);
  console.log('Rental flow smoke passed: inclusive period, price, real blocks, owner isolation, request prefill, unsigned webhook rejected.');
+ const def=await request('/api/rental-flow/definition','GET',undefined,c1);assert.equal(def.status,200);assert.equal((await def.json()).steps.length,6);
+ const {issueCalendar}=await import('./domain/rental-calendar.mjs');
+ const {brazilToday,addDays}=await import('./domain/rental-period.mjs');
+ const testConnection=randomUUID(),testSession='smoke-'+randomUUID(),testJid='5515999990000@s.whatsapp.net';
+ await pool.query("INSERT INTO gs_connections(id,owner_id,kind,name,gateway_session,enabled) VALUES($1,$2,'whatsapp','Teste temporário',$3,true)",[testConnection,owners[0],testSession]);
+ await pool.query('UPDATE gs_rental_settings SET enabled=true WHERE owner_id=$1',[owners[0]]);
+ await pool.query('INSERT INTO gs_rental_requests(owner_id,connection_id,jid,state) VALUES($1,$2,$3,$4)',[owners[0],testConnection,testJid,JSON.stringify({step:'start',category:'Hidráulico',quantity:3})]);
+ const cal=await issueCalendar(pool,{owner_id:owners[0],connection_id:testConnection,session_id:testSession,jid:testJid});
+ const token=new URL(cal).hash.slice(1),start=addDays(brazilToday(),1),end=addDays(start,9);
+ const invalid=await request('/api/rental-calendar/submit','POST',{token:'z'.repeat(43),start,end});assert.equal(invalid.status,410);
+ const submit=await request('/api/rental-calendar/submit','POST',{token,start,end});assert.equal(submit.status,200);assert.equal((await submit.json()).days,10);
+ const repeat=await request('/api/rental-calendar/submit','POST',{token,start,end});assert.equal(repeat.status,410);
+ const queued=await pool.query('SELECT payload,owner_id,connection_id FROM gs_rental_events WHERE session_id=$1',[testSession]);assert.equal(queued.rowCount,1);assert.equal(queued.rows[0].payload.text,'range_'+start+'_'+end);assert.equal(queued.rows[0].owner_id,owners[0]);assert.equal(queued.rows[0].connection_id,testConnection);
+ await pool.query('DELETE FROM gs_rental_events WHERE session_id=$1',[testSession]);
+ await pool.query('DELETE FROM gs_rental_calendar_links WHERE owner_id=$1',[owners[0]]);
+ await pool.query('DELETE FROM gs_rental_requests WHERE connection_id=$1',[testConnection]);
+ await pool.query('DELETE FROM gs_connections WHERE id=$1',[testConnection]);
+ await pool.query('UPDATE gs_rental_settings SET enabled=false WHERE owner_id=$1',[owners[0]]);
+ console.log('Calendar workflow smoke passed: registered definition, valid link, ten days, replay rejected, queued to original owner and chat.');
  const noauth=await request('/api/user-connections');assert.equal(noauth.status,401);
  const remove=await request('/api/user-connections/email/'+ids[0]+'/remove','POST',{},c1);assert.equal(remove.status,200);
  const q=await pool.query('SELECT id FROM gs_connections WHERE id=ANY($1::text[])',[ids]);assert.deepEqual(q.rows.map(x=>x.id),[ids[1]]);
@@ -75,4 +94,4 @@ try{
  let active=0,loaded=0,chats=0,history=0,errors=0;
  for(const {owner_id:owner} of existing.rows){try{const x=await userInbox({p:'/api/inbox',m:'GET',owner});for(const c of x.connections.filter(c=>c.status==='connected')){active++;try{const list=await userInbox({p:'/api/inbox/'+c.id+'/chats',m:'GET',owner});loaded++;chats+=list.chats.length;if(list.chats.length){const messages=await userInbox({p:'/api/inbox/'+c.id+'/messages',m:'GET',owner,query:new URLSearchParams({jid:list.chats[0].jid})});history+=messages.messages.length;}}catch{errors++;}}}catch{errors++;}}
  console.log('Live inbox check: active='+active+' loaded='+loaded+' conversations='+chats+' history_sample='+history+' errors='+errors);
-}finally{if(server)await new Promise(resolve=>server.close(resolve));await pool.query('DELETE FROM gs_rental_requests WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_rental_blocks WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_rental_settings WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_fleet_rates WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_sales_quotes WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_login_sessions WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_connections WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_users WHERE id=ANY($1::text[])',[owners]);await pool.end();}
+}finally{if(server)await new Promise(resolve=>server.close(resolve));await pool.query('DELETE FROM gs_rental_events WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_rental_calendar_links WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_rental_requests WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_rental_blocks WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_rental_settings WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_fleet_rates WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_sales_quotes WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_login_sessions WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_connections WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_users WHERE id=ANY($1::text[])',[owners]);await pool.end();}
