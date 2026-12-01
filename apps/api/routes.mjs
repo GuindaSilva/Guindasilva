@@ -1,3 +1,4 @@
+import {fleetRatesRoute} from './domain/fleet-rates.mjs';
 import {salesQuoteRoute} from './domain/sales-quotes-route.mjs';
 import {passwordHash,passwordMatches,validEmail} from './domain/accounts.mjs';
 import {connectionRoute,selectUserWa,userInbox} from './integrations/user-connections.mjs';
@@ -36,6 +37,7 @@ export async function api(req,res,url,ready){
   if(!ready)throw err(503,'Banco indisponível');
   const session=await auth(req),key=session.key,owner=session.owner;
   if(p==='/api/me'&&m==='GET')return send(res,200,{ok:true,id:owner,name:session.name,email:session.email,admin:owner==='admin'});
+  if(p==='/api/fleet-rates')return send(res,200,await fleetRatesRoute({m,owner,readBody:()=>body(req)}));
   if(p==='/api/sales-quotes'||p.startsWith('/api/sales-quotes/')){const result=await salesQuoteRoute({p,m,owner,readBody:()=>body(req)});if(!result)throw err(404,'Rota não encontrada');if(result.pdf){res.writeHead(200,{'Content-Type':'application/pdf','Content-Disposition':'attachment; filename="'+result.filename+'"','Cache-Control':'private, no-store'});return res.end(result.pdf);}return send(res,200,result);}
   if(p==='/api/inbox'||p.startsWith('/api/inbox/')){const result=await userInbox({p,m,owner,readBody:()=>body(req,p.endsWith('/send')?7100000:100000),query:url.searchParams});if(result===null)throw err(404,'Rota não encontrada');if(result.media){const r=result.media;const mime=r.headers.get('content-type')||'application/octet-stream';res.writeHead(200,{'Content-Type':mime,'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff','Content-Disposition':mime.startsWith('image/')||mime.startsWith('audio/')||mime.startsWith('video/')?'inline':'attachment'});return res.end(Buffer.from(await r.arrayBuffer()));}return send(res,200,result);}
   if(p.startsWith('/api/user-connections')){const result=await connectionRoute({p,m,owner,readBody:()=>body(req),query:url.searchParams});if(result===null)throw err(404,'Rota não encontrada');return send(res,200,result);}
