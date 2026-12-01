@@ -12,7 +12,7 @@ export async function prepareQuoteChannel({channel,row,owner,db=pool,waFactory=w
  for(const c of q.rows){try{const wa=waFactory(c.gateway_session),s=await wa.session();if(['CONNECTED','OPEN'].includes(String((s.data??s).status).toUpperCase()))return (recipient,pdf,filename,message)=>wa.sendPdf(recipient,pdf,filename,message);}catch{}}
  throw Error(preferred?'WhatsApp da conversa indisponível.':'Nenhum WhatsApp conectado.');
 }
-export async function automaticQuoteDispatch({owner,row,pdfFor,db=pool,prepare=prepareQuoteChannel,resendId=null}){
+export async function automaticQuoteDispatch({owner,row,pdfFor,db=pool,prepare=prepareQuoteChannel,resendId=null,checkAvailability=null}){
  if(process.env.ENABLE_REAL_SEND!=='true')throw err(503,'Envio real desativado');
  if(resendId!==null&&(typeof resendId!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(resendId)))throw err(400,'Identificador de reenvio inválido');
  const id=row.id,revision=String(row.revision)+(resendId?':resend:'+resendId.toLowerCase():''),channels=['whatsapp','email'],plan=planDispatch({quoteId:id,revision,documentKey:'sales:'+id+':'+revision,email:row.payload.client.email,phone:row.payload.client.phone});
@@ -25,6 +25,7 @@ export async function automaticQuoteDispatch({owner,row,pdfFor,db=pool,prepare=p
  const pdf=ready.size?await pdfFor(row):null;
  const client=await db.connect(),claimed=[];
  try{await client.query('BEGIN');const lock=await client.query('SELECT revision FROM gs_sales_quotes WHERE id=$1 AND owner_id=$2 AND deleted_at IS NULL FOR UPDATE',[id,owner]);if(lock.rows[0]?.revision!==row.revision)throw err(409,'Orçamento alterado. Abra a versão mais recente.');
+ if(checkAvailability)await checkAvailability(owner,row.payload,{db:client,quoteId:id,lock:true});
  const old=await client.query('SELECT channel,state,recipient,id FROM quote_dispatch WHERE quote_id=$1 AND revision=$2',[id,revision]);
  for(const channel of channels){const job=jobs.get(channel);if(!job)continue;const previous=old.rows.find(x=>x.channel===channel&&x.recipient===job.recipient),blocked=old.rows.find(x=>x.channel===channel&&['accepted','delivered','processing','unknown'].includes(x.state));if(blocked){results.set(channel,{channel,state:blocked.state,already:true});continue;}
  const sender=ready.get(channel),reason=results.get(channel)?.reason||null;
