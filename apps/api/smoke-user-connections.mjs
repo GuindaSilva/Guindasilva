@@ -1,0 +1,33 @@
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import {randomUUID,randomBytes} from 'node:crypto';
+import {api} from './routes.mjs';
+import {pool,migrate} from './db.mjs';
+import {passwordHash} from './domain/accounts.mjs';
+const owners=[randomUUID(),randomUUID()],ids=[randomUUID(),randomUUID()],password=randomBytes(24).toString('hex');
+const emails=owners.map(x=>'smoke-'+x+'@example.test');
+let server;
+try{
+ await migrate();
+ const hash=await passwordHash(password);
+ for(let i=0;i<2;i++){
+  await pool.query('INSERT INTO gs_users(id,email,name,password_hash) VALUES($1,$2,$3,$4)',[owners[i],emails[i],'Teste temporário',hash]);
+  await pool.query("INSERT INTO gs_connections(id,owner_id,kind,name,address,enabled) VALUES($1,$2,'email','Teste temporário',$3,false)",[ids[i],owners[i],emails[i]]);
+ }
+ server=http.createServer((req,res)=>api(req,res,new URL(req.url,'http://localhost'),true));
+ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+ const base='http://127.0.0.1:'+server.address().port;
+ async function request(path,method='GET',data,cookie){return fetch(base+path,{method,headers:{...(data===undefined?{}:{'content-type':'application/json'}),...(cookie?{cookie}:{})},body:data===undefined?undefined:JSON.stringify(data)});}
+ const login=async i=>{const r=await request('/api/login','POST',{email:emails[i],password});assert.equal(r.status,200);return r.headers.get('set-cookie').split(';')[0];};
+ const c1=await login(0),c2=await login(1);
+ for(const [i,c] of [[0,c1],[1,c2]]){
+  const me=await request('/api/me','GET',undefined,c);assert.equal((await me.json()).id,owners[i]);
+  const list=await request('/api/user-connections','GET',undefined,c);assert.equal(list.status,200);const rows=await list.json();assert.deepEqual(rows.email.map(x=>x.id),[ids[i]]);assert.equal(rows.whatsapp.length,0);
+  const cross=await request('/api/user-connections/email/'+ids[1-i]+'/remove','POST',{},c);assert.equal(cross.status,404);
+  const admin=await request('/api/users','GET',undefined,c);assert.equal(admin.status,403);
+ }
+ const noauth=await request('/api/user-connections');assert.equal(noauth.status,401);
+ const remove=await request('/api/user-connections/email/'+ids[0]+'/remove','POST',{},c1);assert.equal(remove.status,200);
+ const q=await pool.query('SELECT id FROM gs_connections WHERE id=ANY($1::text[])',[ids]);assert.deepEqual(q.rows.map(x=>x.id),[ids[1]]);
+ console.log('User connection integration smoke passed: independent login, lists, ownership, unauthorized access, own removal.');
+}finally{if(server)await new Promise(resolve=>server.close(resolve));await pool.query('DELETE FROM gs_connections WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_users WHERE id=ANY($1::text[])',[owners]);await pool.end();}
