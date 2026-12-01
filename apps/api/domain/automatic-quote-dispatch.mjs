@@ -1,3 +1,4 @@
+import {quoteNumber} from './sales-quote.mjs';
 import {pool} from '../db.mjs';
 import {planDispatch} from './quote-dispatch.mjs';
 import {wakgFromEnv} from '../integrations/wakg.mjs';
@@ -5,7 +6,7 @@ import {operationalSmtp} from '../integrations/config.mjs';
 const err=(status,message)=>Object.assign(Error(message),{status});
 export function dispatchMessage(row){return row.payload.is_demo?'Segue o orçamento de teste da Guindasilva. Valores demonstrativos, sem validade comercial.':row.payload.status==='paid'?'Confirmamos o recebimento integral. Segue o orçamento com a indicação de pagamento. Equipe comercial Guindasilva.':'Segue o orçamento solicitado. Equipe comercial Guindasilva.';}
 export async function prepareQuoteChannel({channel,row,owner,db=pool,waFactory=wakgFromEnv,mailFactory=operationalSmtp}){
- if(channel==='email'){const smtp=await mailFactory(owner);await smtp.verify();return (recipient,pdf,filename,message)=>smtp.sendPdf(recipient,pdf,filename,'Orçamento Guindasilva nº '+row.number,message);}
+ if(channel==='email'){const smtp=await mailFactory(owner);await smtp.verify();return (recipient,pdf,filename,message)=>smtp.sendPdf(recipient,pdf,filename,'Orçamento Guindasilva nº '+quoteNumber(row),message);}
  const preferred=row.payload.connection||null;
  const q=await db.query("SELECT id,gateway_session FROM gs_connections WHERE owner_id=$1 AND kind='whatsapp' AND enabled AND ($2::text IS NULL OR id=$2) ORDER BY created_at,id",[owner,preferred]);
  for(const c of q.rows){try{const wa=waFactory(c.gateway_session),s=await wa.session();if(['CONNECTED','OPEN'].includes(String((s.data??s).status).toUpperCase()))return (recipient,pdf,filename,message)=>wa.sendPdf(recipient,pdf,filename,message);}catch{}}
@@ -30,7 +31,7 @@ export async function automaticQuoteDispatch({owner,row,pdfFor,db=pool,prepare=p
  if(previous){const q=await client.query("UPDATE quote_dispatch SET state=$2,attempts=attempts+CASE WHEN $2='processing' THEN 1 ELSE 0 END,last_error=$3,updated_at=now() WHERE id=$1 AND state IN ('failed','queued') RETURNING id,channel,recipient",[previous.id,sender?'processing':'failed',reason]);if(sender&&q.rowCount)claimed.push(q.rows[0]);}
  else{const q=await client.query("INSERT INTO quote_dispatch(quote_id,revision,channel,recipient,document_key,state,attempts,last_error) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id,channel,recipient",[id,revision,channel,job.recipient,job.document_key,sender?'processing':'failed',sender?1:0,reason]);if(sender)claimed.push(q.rows[0]);}}
  await client.query('COMMIT');}catch(e){await client.query('ROLLBACK');throw e;}finally{client.release();}
- const filename='orcamento-'+row.number+'.pdf',message=dispatchMessage(row);
+ const filename='orcamento-'+quoteNumber(row)+'.pdf',message=dispatchMessage(row);
  await Promise.all(claimed.map(async j=>{let state='unknown',providerId=null,reason=null;try{const result=await ready.get(j.channel)(j.recipient,pdf,filename,message);state='accepted';providerId=j.channel==='whatsapp'?result.data?.key?.id||null:result.messageId||null;}catch(e){if([400,401,403,404,422].includes(e.status)){state='failed';reason='Provedor recusou o envio.';}else reason='O provedor não confirmou o resultado. Confira antes de reenviar.';}await db.query('UPDATE quote_dispatch SET state=$2,provider_id=$3,last_error=$4,updated_at=now() WHERE id=$1',[j.id,state,providerId,reason]);results.set(j.channel,{channel:j.channel,state,reason});}));
  const output=channels.map(channel=>results.get(channel)||{channel,state:'unknown',reason:'Resultado não confirmado.'});
  if(output.some(x=>['accepted','delivered'].includes(x.state)))await db.query("UPDATE gs_sales_quotes SET payload=jsonb_set(payload,'{status}','\"sent\"'),updated_at=now() WHERE id=$1 AND owner_id=$2 AND revision=$3 AND payload->>'status'<>'paid'",[id,owner,row.revision]);
