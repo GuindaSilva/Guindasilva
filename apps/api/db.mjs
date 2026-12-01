@@ -10,7 +10,7 @@ export async function migrate(){
   await c.query('BEGIN');
   await c.query('SELECT pg_advisory_xact_lock(172311)');
   await c.query('CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())');
-  for(const name of ['001_fleet.sql','002_quote_dispatch.sql','003_commercial.sql','004_connections.sql','005_user_connections.sql','006_google_oauth.sql','007_sessions.sql','008_chat_metadata.sql','009_sales_quotes.sql','010_fleet_rates.sql','011_rental_flow.sql','012_rental_calendar.sql','013_workflows.sql','014_quote_payments.sql','015_demo_catalog.sql']){
+  for(const name of ['001_fleet.sql','002_quote_dispatch.sql','003_commercial.sql','004_connections.sql','005_user_connections.sql','006_google_oauth.sql','007_sessions.sql','008_chat_metadata.sql','009_sales_quotes.sql','010_fleet_rates.sql','011_rental_flow.sql','012_rental_calendar.sql','013_workflows.sql','014_quote_payments.sql','015_demo_catalog.sql','016_quote_numbers.sql']){
    const done=await c.query('SELECT name FROM schema_migrations WHERE name=$1',[name]);
    if(done.rowCount)continue;
    const sql=(await readFile(new URL('../../db/'+name,import.meta.url),'utf8')).replace(/^BEGIN;\s*$/gm,'').replace(/^COMMIT;\s*$/gm,'');
