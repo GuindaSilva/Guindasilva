@@ -26,8 +26,17 @@ try{
   const cross=await request('/api/user-connections/email/'+ids[1-i]+'/remove','POST',{},c);assert.equal(cross.status,404);
   const admin=await request('/api/users','GET',undefined,c);assert.equal(admin.status,403);
  }
+ const inbox=await request('/api/inbox','GET',undefined,c1);assert.equal(inbox.status,200);assert.deepEqual((await inbox.json()).connections,[]);
+ const denied=await request('/api/inbox/legacy-wa/chats','GET',undefined,c1);assert.equal(denied.status,404);
+ const unauthInbox=await request('/api/inbox');assert.equal(unauthInbox.status,401);
  const noauth=await request('/api/user-connections');assert.equal(noauth.status,401);
  const remove=await request('/api/user-connections/email/'+ids[0]+'/remove','POST',{},c1);assert.equal(remove.status,200);
  const q=await pool.query('SELECT id FROM gs_connections WHERE id=ANY($1::text[])',[ids]);assert.deepEqual(q.rows.map(x=>x.id),[ids[1]]);
- console.log('User connection integration smoke passed: independent login, lists, ownership, unauthorized access, own removal.');
+ console.log('User connection integration smoke passed: independent login, lists, ownership, unauthorized access, own removal, inbox isolation.');
+ // Read-only verification of actual paired accounts. Do not log identities or message contents.
+ const {userInbox}=await import('./integrations/user-connections.mjs');
+ const existing=await pool.query("SELECT DISTINCT owner_id FROM gs_connections WHERE kind='whatsapp' AND enabled");
+ let active=0,loaded=0,chats=0,history=0,errors=0;
+ for(const {owner_id:owner} of existing.rows){try{const x=await userInbox({p:'/api/inbox',m:'GET',owner});for(const c of x.connections.filter(c=>c.status==='connected')){active++;try{const list=await userInbox({p:'/api/inbox/'+c.id+'/chats',m:'GET',owner});loaded++;chats+=list.chats.length;if(list.chats.length){const messages=await userInbox({p:'/api/inbox/'+c.id+'/messages',m:'GET',owner,query:new URLSearchParams({jid:list.chats[0].jid})});history+=messages.messages.length;}}catch{errors++;}}}catch{errors++;}}
+ console.log('Live inbox check: active='+active+' loaded='+loaded+' conversations='+chats+' history_sample='+history+' errors='+errors);
 }finally{if(server)await new Promise(resolve=>server.close(resolve));await pool.query('DELETE FROM gs_login_sessions WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_connections WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_users WHERE id=ANY($1::text[])',[owners]);await pool.end();}
