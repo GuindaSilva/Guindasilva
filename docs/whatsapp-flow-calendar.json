@@ -1,0 +1,51 @@
+{
+  "version": "7.2",
+  "screens": [
+    {
+      "id": "RENTAL_PERIOD",
+      "title": "Período de locação",
+      "terminal": true,
+      "success": true,
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          {
+            "type": "Form",
+            "name": "period_form",
+            "children": [
+              {
+                "type": "TextHeading",
+                "text": "Quando você precisa dos equipamentos?"
+              },
+              {
+                "type": "CalendarPicker",
+                "name": "period",
+                "mode": "range",
+                "label": {
+                  "start-date": "Início da locação",
+                  "end-date": "Último dia"
+                },
+                "required": {
+                  "start-date": true,
+                  "end-date": true
+                },
+                "min-days": 0,
+                "max-days": 365
+              },
+              {
+                "type": "Footer",
+                "label": "Confirmar período",
+                "on-click-action": {
+                  "name": "complete",
+                  "payload": {
+                    "period": "${form.period}"
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}
