@@ -50,6 +50,21 @@ try{
  const changeRate=await request('/api/fleet-rates','POST',{...rate,unit_cents:200000},c1);assert.equal(changeRate.status,200);
  const savedRate=await request('/api/sales-quotes/'+equipmentQuote.id,'POST',{...equipQuote,revision:equipmentQuote.revision,items:[{...equipQuote.items[0],quantity:4}]},c1);assert.equal(savedRate.status,200);assert.equal((await savedRate.json()).total,6000);
  console.log('Fleet rates smoke passed: owner isolation, price validation, equipment selection, quantity calculation and historical quote rate.');
+ const rentalQuote=await request('/api/sales-quotes','POST',{...equipQuote,rentalStart:'2026-12-01',rentalEnd:'2026-12-10',items:[{...equipQuote.items[0],unit_cents:200000}]},c1);assert.equal(rentalQuote.status,200);const rq=await rentalQuote.json();assert.equal(rq.rentalDays,10);assert.equal(rq.total,60000);
+ const av={category:'Hidráulico',start:'2026-12-01',end:'2026-12-10',quantity:1};
+ const pending=await request('/api/rental-flow/availability','POST',av,c1);assert.equal((await pending.json()).confirmed,false);
+ await pool.query('INSERT INTO gs_rental_settings(owner_id,enabled,verified_at) VALUES($1,false,now())',[owners[0]]);
+ const avail=await request('/api/rental-flow/availability','POST',av,c1);assert.equal((await avail.json()).count,1);
+ const booking=await request('/api/rental-flow/blocks','POST',{id:'test-block',equipment:'test-fleet',start:'2026-12-05',end:'2026-12-06',kind:'Reserva'},c1);assert.equal(booking.status,200);
+ const blockedRental=await request('/api/rental-flow/availability','POST',av,c1);assert.equal((await blockedRental.json()).count,0);
+ const otherRental=await request('/api/rental-flow/availability','POST',av,c2);assert.equal((await otherRental.json()).confirmed,false);
+ const requestState={step:'human',category:'Hidráulico',quantity:3,start:'2026-12-01',end:'2026-12-10',days:10};
+ await pool.query('INSERT INTO gs_rental_requests(owner_id,connection_id,jid,state) VALUES($1,$2,$3,$4)',[owners[0],'test-connection','5515999990000@s.whatsapp.net',JSON.stringify(requestState)]);
+ const query='?connection=test-connection&jid='+encodeURIComponent('5515999990000@s.whatsapp.net');
+ const state=await request('/api/rental-flow/request'+query,'GET',undefined,c1);assert.deepEqual((await state.json()).request,requestState);
+ const otherState=await request('/api/rental-flow/request'+query,'GET',undefined,c2);assert.equal((await otherState.json()).request,null);
+ const unsigned=await request('/api/rental-webhook','POST',{sessionId:'test'});assert.equal(unsigned.status,401);
+ console.log('Rental flow smoke passed: inclusive period, price, real blocks, owner isolation, request prefill, unsigned webhook rejected.');
  const noauth=await request('/api/user-connections');assert.equal(noauth.status,401);
  const remove=await request('/api/user-connections/email/'+ids[0]+'/remove','POST',{},c1);assert.equal(remove.status,200);
  const q=await pool.query('SELECT id FROM gs_connections WHERE id=ANY($1::text[])',[ids]);assert.deepEqual(q.rows.map(x=>x.id),[ids[1]]);
@@ -60,4 +75,4 @@ try{
  let active=0,loaded=0,chats=0,history=0,errors=0;
  for(const {owner_id:owner} of existing.rows){try{const x=await userInbox({p:'/api/inbox',m:'GET',owner});for(const c of x.connections.filter(c=>c.status==='connected')){active++;try{const list=await userInbox({p:'/api/inbox/'+c.id+'/chats',m:'GET',owner});loaded++;chats+=list.chats.length;if(list.chats.length){const messages=await userInbox({p:'/api/inbox/'+c.id+'/messages',m:'GET',owner,query:new URLSearchParams({jid:list.chats[0].jid})});history+=messages.messages.length;}}catch{errors++;}}}catch{errors++;}}
  console.log('Live inbox check: active='+active+' loaded='+loaded+' conversations='+chats+' history_sample='+history+' errors='+errors);
-}finally{if(server)await new Promise(resolve=>server.close(resolve));await pool.query('DELETE FROM gs_fleet_rates WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_sales_quotes WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_login_sessions WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_connections WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_users WHERE id=ANY($1::text[])',[owners]);await pool.end();}
+}finally{if(server)await new Promise(resolve=>server.close(resolve));await pool.query('DELETE FROM gs_rental_requests WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_rental_blocks WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_rental_settings WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_fleet_rates WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_sales_quotes WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_login_sessions WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_connections WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_users WHERE id=ANY($1::text[])',[owners]);await pool.end();}
