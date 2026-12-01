@@ -8,7 +8,7 @@ import {planDispatch} from './domain/quote-dispatch.mjs';
 import {timingSafeEqual,createHash,randomBytes} from 'node:crypto';
 import {pool} from './db.mjs';
 import {interval} from './domain/fleet.mjs';
-const sessions=new Map(),attempts=new Map();
+const attempts=new Map();
 const digest=s=>createHash('sha256').update(s).digest();
 function send(res,status,body){res.writeHead(status,{'Content-Type':'application/json; charset=utf-8'});res.end(JSON.stringify(body));}
 function err(status,message){return Object.assign(new Error(message),{status});}
@@ -16,7 +16,7 @@ async function body(req){if(!/^application\/json(?:;|$)/i.test(req.headers['cont
 const str=(v,max=200)=>typeof v==='string'?v.trim().slice(0,max):'';
 const uuid=v=>typeof v==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
 const cookie=req=>String(req.headers.cookie||'').split(';').map(s=>s.trim()).find(s=>s.startsWith('gs_session='))?.slice(11);
-function auth(req){const key=cookie(req);const session=sessions.get(key);if(!session||session.until<Date.now()){sessions.delete(key);throw err(401,'Faça login');}return {key,...session};}
+async function auth(req){const token=cookie(req);if(!token||!(/^[a-f0-9]{64}$/).test(token))throw err(401,'Faça login');const key=digest(token).toString('hex');const q=await pool.query('SELECT owner_id,name,email FROM gs_login_sessions WHERE token_hash=$1 AND expires_at>now()',[key]);if(!q.rowCount)throw err(401,'Faça login');const row=q.rows[0];return {key,owner:row.owner_id,name:row.name,email:row.email};}
 async function audit(client,action,id){await client.query('INSERT INTO audit_events(action,entity_id) VALUES($1,$2)',[action,id]);}
 async function tx(fn){const c=await pool.connect();try{await c.query('BEGIN');const result=await fn(c);await c.query('COMMIT');return result;}catch(e){await c.query('ROLLBACK');throw e;}finally{c.release();}}
 export async function api(req,res,url,ready){
@@ -28,19 +28,19 @@ export async function api(req,res,url,ready){
    const key='global';const a=attempts.get(key)||{n:0,until:now+60000};if(a.n>=10)throw err(429,'Tente novamente em um minuto');a.n++;attempts.set(key,a);
    const b=await body(req);
    const adminEmail=String(process.env.ADMIN_EMAIL||'').toLowerCase(),email=String(b.email||adminEmail).trim().toLowerCase();let owner='admin',name='Administrador';if(email===adminEmail){if(!timingSafeEqual(digest(String(b.password||'')),digest(process.env.ADMIN_PASSWORD)))throw err(401,'Credencial inválida');}else{const q=await pool.query('SELECT id,name,password_hash FROM gs_users WHERE email=$1',[email]);const user=q.rows[0];if(!user||!await passwordMatches(b.password,user.password_hash))throw err(401,'Credencial inválida');owner=user.id;name=user.name;}
-   attempts.delete(key);for(const [k,v] of sessions)if(v.until<now)sessions.delete(k);
-   const token=randomBytes(32).toString('hex');sessions.set(token,{until:now+8*3600000,owner,name,email});
-   res.setHeader('Set-Cookie','gs_session='+token+'; Path=/api; HttpOnly; Secure; SameSite=Strict; Max-Age=28800');return send(res,200,{ok:true});
+   attempts.delete(key);await pool.query('DELETE FROM gs_login_sessions WHERE expires_at<=now()');
+   const token=randomBytes(32).toString('hex');await pool.query("INSERT INTO gs_login_sessions(token_hash,owner_id,name,email,expires_at) VALUES($1,$2,$3,$4,now()+interval '30 days')",[digest(token).toString('hex'),owner,name,email]);
+   res.setHeader('Set-Cookie','gs_session='+token+'; Path=/api; HttpOnly; Secure; SameSite=Strict; Max-Age=2592000');return send(res,200,{ok:true});
   }
   if(!ready)throw err(503,'Banco indisponível');
-  const session=auth(req),key=session.key,owner=session.owner;
+  const session=await auth(req),key=session.key,owner=session.owner;
   if(p==='/api/me'&&m==='GET')return send(res,200,{ok:true,id:owner,name:session.name,email:session.email,admin:owner==='admin'});
   if(p.startsWith('/api/user-connections')){const result=await connectionRoute({p,m,owner,readBody:()=>body(req),query:url.searchParams});if(result===null)throw err(404,'Rota não encontrada');return send(res,200,result);}
   if(p==='/api/users'&&owner==='admin'){if(m==='GET'){const q=await pool.query('SELECT id,email,name,created_at FROM gs_users ORDER BY created_at');return send(res,200,q.rows);}if(m==='POST'){const b=await body(req),email=str(b.email,254).toLowerCase(),name=str(b.name,100);if(!name||!validEmail(email)||email===String(process.env.ADMIN_EMAIL).toLowerCase())throw err(400,'Nome ou e-mail inválido');let hash;try{hash=await passwordHash(b.password);}catch(e){throw err(400,e.message);}try{const q=await pool.query('INSERT INTO gs_users(id,email,name,password_hash) VALUES($1,$2,$3,$4) RETURNING id,email,name',[randomUUID(),email,name,hash]);return send(res,201,q.rows[0]);}catch(e){if(e.code==='23505')throw err(409,'E-mail já cadastrado');throw e;}}}
-  if(p==='/api/logout'&&m==='POST'){sessions.delete(key);res.setHeader('Set-Cookie','gs_session=; Path=/api; HttpOnly; Secure; SameSite=Strict; Max-Age=0');return send(res,200,{ok:true});}
+  if(p==='/api/logout'&&m==='POST'){await pool.query('DELETE FROM gs_login_sessions WHERE token_hash=$1',[key]);res.setHeader('Set-Cookie','gs_session=; Path=/api; HttpOnly; Secure; SameSite=Strict; Max-Age=0');return send(res,200,{ok:true});}
   if(owner!=='admin'&&p!=='/api/whatsapp/interactive-test')throw err(403,'Acesso restrito ao administrador');
   if(p==='/api/connections/email'&&m==='POST'){const b=await body(req);try{await configureEmail(b);return send(res,200,{ok:true});}catch{throw err(400,'Não foi possível validar o provedor. Confira credenciais, remetente e endereço de teste.');}}
-  if(p==='/api/logout'&&m==='POST'){sessions.delete(key);res.setHeader('Set-Cookie','gs_session=; Path=/api; HttpOnly; Secure; SameSite=Strict; Max-Age=0');return send(res,200,{ok:true});}
+  if(p==='/api/logout'&&m==='POST'){await pool.query('DELETE FROM gs_login_sessions WHERE token_hash=$1',[key]);res.setHeader('Set-Cookie','gs_session=; Path=/api; HttpOnly; Secure; SameSite=Strict; Max-Age=0');return send(res,200,{ok:true});}
   if(p==='/api/fleet'&&m==='GET'){const q=await pool.query('SELECT * FROM fleet_equipment ORDER BY created_at DESC LIMIT 500');return send(res,200,q.rows);}
   if(p==='/api/fleet'&&m==='POST'){
    const b=await body(req),name=str(b.name),category=str(b.category,80);
