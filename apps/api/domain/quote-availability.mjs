@@ -10,10 +10,9 @@ export function planUnits(items,rates,blocked=[],existing=[]){
  return {units:selected,details};
 }
 export async function quoteAvailability(owner,p,{db=pool,quoteId=null,lock=false,requireDates=true}={}){
- const items=(p.items||[]).filter(i=>i.equipment_id);if(!items.length)return {units:[],details:[]};
+ const items=(p.items||[]).filter(i=>i?.equipment_id);const own=quoteId?await db.query('SELECT equipment_id,start_date::text AS start,end_date::text AS end FROM gs_rental_blocks WHERE owner_id=$1 AND quote_id=$2',[owner,quoteId]):{rows:[]};if(!items.length){if(own.rows.length)throw err(409,'O orçamento já possui reserva. Não remova os equipamentos reservados.');return {units:[],details:[]};}
  const hasDates=!!p.rentalStart&&!!p.rentalEnd;if(hasDates)rentalDays(p.rentalStart,p.rentalEnd);else if(requireDates)throw err(400,'Informe o período de locação antes de salvar ou enviar o orçamento.');
  const rates=await db.query('SELECT equipment_id,name,category,unit,unit_cents,active,is_demo FROM gs_fleet_rates WHERE owner_id=$1 ORDER BY equipment_id'+(lock?' FOR UPDATE':''),[owner]);
- const own=quoteId?await db.query('SELECT equipment_id,start_date::text AS start,end_date::text AS end FROM gs_rental_blocks WHERE owner_id=$1 AND quote_id=$2',[owner,quoteId]):{rows:[]};
  const end=hasDates?addDays(p.rentalEnd,1):null;
  if(own.rows.length&&(!hasDates||own.rows.some(b=>b.start!==p.rentalStart||b.end!==end)))throw err(409,'O orçamento já possui reserva. Não é possível alterar o período reservado.');
  const blocked=hasDates?await db.query('SELECT DISTINCT equipment_id FROM gs_rental_blocks WHERE owner_id=$1 AND start_date<$3::date AND end_date>$2::date AND ($4::uuid IS NULL OR quote_id IS DISTINCT FROM $4::uuid)',[owner,p.rentalStart,end,quoteId]):{rows:[]};
