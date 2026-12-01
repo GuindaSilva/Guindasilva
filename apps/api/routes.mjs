@@ -1,3 +1,4 @@
+import {submitCalendar} from './domain/rental-calendar.mjs';
 import {rentalRoute,receiveRentalWebhook} from './domain/rental-route.mjs';
 import {fleetRatesRoute} from './domain/fleet-rates.mjs';
 import {salesQuoteRoute} from './domain/sales-quotes-route.mjs';
@@ -25,6 +26,7 @@ async function tx(fn){const c=await pool.connect();try{await c.query('BEGIN');co
 export async function api(req,res,url,ready){
  const p=url.pathname,m=req.method;
  try{
+  if(p==='/api/rental-calendar/submit'&&m==='POST'){if(!ready)throw err(503,'Serviço indisponível');return send(res,200,await submitCalendar(await body(req,4096)));}
   if(p==='/api/rental-webhook')return receiveRentalWebhook(req,res,ready);
   if(p==='/api/login'&&m==='POST'){
    if(!ready||!process.env.ADMIN_PASSWORD||process.env.ADMIN_PASSWORD.length<16)throw err(503,'Acesso operacional ainda não configurado');
