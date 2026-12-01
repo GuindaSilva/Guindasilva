@@ -65,6 +65,7 @@ export async function api(req,res,url,ready){
   }
   if(p==='/api/whatsapp/messages'&&m==='GET'){try{return send(res,200,await wakgFromEnv().messages(String(url.searchParams.get('phone')||'')));}catch{throw err(503,'Não foi possível obter mensagens');}}
   if(p==='/api/whatsapp/send'&&m==='POST'){const b=await body(req),phone=str(b.phone,20),message=str(b.message,4000);if(!message||!/^55[1-9]\\d{9,10}$/.test(phone))throw err(400,'Telefone ou mensagem inválida');try{await wakgFromEnv().sendText(phone,message);return send(res,200,{accepted:true});}catch{throw err(503,'WhatsApp não confirmou o envio');}}
+  if(p==='/api/whatsapp/interactive-test'&&m==='POST'){const b=await body(req);if(b.confirm!==true)throw err(400,'Confirme o envio de teste');const phone=str(b.phone,20),message=str(b.message,1000);if(!/^55[1-9]\d{9,10}$/.test(phone)||!message||!Array.isArray(b.options)||b.options.length<1||b.options.length>10)throw err(400,'Confira destinatário e opções');try{const wa=wakgFromEnv();const session=await wa.session();if(String(session?.data?.status).toUpperCase()!=='CONNECTED')throw Error('Sessão não conectada');await wa.sendButtons(phone,message,b.options);return send(res,200,{accepted:true});}catch{throw err(503,'WhatsApp não confirmou o menu. Confira o pareamento e os botões.');}}
   if(p==='/api/whatsapp/chats'&&m==='GET'){try{return send(res,200,await wakgFromEnv().chats());}catch{throw err(503,'WhatsApp indisponível');}}
   const quoteAction=p.match(/^\/api\/quotes\/([0-9a-f-]+)\/(pdf|send|dispatch)$/i);
   if(quoteAction&&uuid(quoteAction[1])){
