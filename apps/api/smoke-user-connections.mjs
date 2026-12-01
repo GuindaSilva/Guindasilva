@@ -29,6 +29,16 @@ try{
  const inbox=await request('/api/inbox','GET',undefined,c1);assert.equal(inbox.status,200);assert.deepEqual((await inbox.json()).connections,[]);
  const denied=await request('/api/inbox/legacy-wa/chats','GET',undefined,c1);assert.equal(denied.status,404);
  const unauthInbox=await request('/api/inbox');assert.equal(unauthInbox.status,401);
+ const example={title:'Teste temporário',client:{name:'Teste temporário',email:'example@example.test',phone:'5515999990000'},items:[{description:'Diária',quantity:2,unit_cents:10000}],discountType:'percent',discount:10};
+ const created=await request('/api/sales-quotes','POST',example,c1);assert.equal(created.status,200);const quote=await created.json();assert.equal(quote.total,180);
+ const list1=await request('/api/sales-quotes','GET',undefined,c1);assert.deepEqual((await list1.json()).quotes.map(x=>x.id),[quote.id]);
+ const list2=await request('/api/sales-quotes','GET',undefined,c2);assert.deepEqual((await list2.json()).quotes,[]);
+ const blocked=await request('/api/sales-quotes/'+quote.id+'/pdf','GET',undefined,c2);assert.equal(blocked.status,404);
+ const pdf=await request('/api/sales-quotes/'+quote.id+'/pdf','GET',undefined,c1);assert.equal(pdf.status,200);assert.equal(Buffer.from(await pdf.arrayBuffer()).subarray(0,5).toString(),'%PDF-');
+ const same=await request('/api/sales-quotes/'+quote.id,'POST',{...example,revision:quote.revision},c1);assert.equal(same.status,200);assert.equal((await same.json()).revision,quote.revision);
+ const dup=await request('/api/sales-quotes/'+quote.id+'/duplicate','POST',{},c1);assert.equal(dup.status,200);assert.notEqual((await dup.json()).id,quote.id);
+ const removeQuote=await request('/api/sales-quotes/'+quote.id+'/delete','POST',{},c1);assert.equal(removeQuote.status,200);
+ console.log('Sales quote smoke passed: create, totals, isolation, PDF, unchanged revision, duplicate, delete.');
  const noauth=await request('/api/user-connections');assert.equal(noauth.status,401);
  const remove=await request('/api/user-connections/email/'+ids[0]+'/remove','POST',{},c1);assert.equal(remove.status,200);
  const q=await pool.query('SELECT id FROM gs_connections WHERE id=ANY($1::text[])',[ids]);assert.deepEqual(q.rows.map(x=>x.id),[ids[1]]);
@@ -39,4 +49,4 @@ try{
  let active=0,loaded=0,chats=0,history=0,errors=0;
  for(const {owner_id:owner} of existing.rows){try{const x=await userInbox({p:'/api/inbox',m:'GET',owner});for(const c of x.connections.filter(c=>c.status==='connected')){active++;try{const list=await userInbox({p:'/api/inbox/'+c.id+'/chats',m:'GET',owner});loaded++;chats+=list.chats.length;if(list.chats.length){const messages=await userInbox({p:'/api/inbox/'+c.id+'/messages',m:'GET',owner,query:new URLSearchParams({jid:list.chats[0].jid})});history+=messages.messages.length;}}catch{errors++;}}}catch{errors++;}}
  console.log('Live inbox check: active='+active+' loaded='+loaded+' conversations='+chats+' history_sample='+history+' errors='+errors);
-}finally{if(server)await new Promise(resolve=>server.close(resolve));await pool.query('DELETE FROM gs_login_sessions WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_connections WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_users WHERE id=ANY($1::text[])',[owners]);await pool.end();}
+}finally{if(server)await new Promise(resolve=>server.close(resolve));await pool.query('DELETE FROM gs_sales_quotes WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_login_sessions WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_connections WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_users WHERE id=ANY($1::text[])',[owners]);await pool.end();}
