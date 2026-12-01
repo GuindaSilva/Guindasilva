@@ -26,7 +26,7 @@ export async function salesQuoteRoute({p,m,owner,readBody,query}){
  if(action==='dispatch'&&m==='GET'){const q=await pool.query('SELECT channel,state,updated_at FROM quote_dispatch WHERE quote_id=$1 AND revision=$2',[id,String(row.revision)]);return {channels:q.rows};}
  if(action==='send'&&m==='POST'){
   const b=await readBody();if(b.confirm!==true||b.revision!==row.revision)throw err(400,'Confirme a versão e os destinatários');if(process.env.ENABLE_REAL_SEND!=='true')throw err(503,'Envio real desativado');
-  if(b.auto===true)return automaticQuoteDispatch({owner,row,pdfFor});
+  if(b.auto===true)return automaticQuoteDispatch({owner,row,pdfFor,resendId:b.resendId??null});
   const selected=b.channel==='whatsapp'?['whatsapp']:b.channel==='email'?['email']:['whatsapp','email'];
   const plan=planDispatch({quoteId:id,revision:String(row.revision),documentKey:'sales:'+id+':'+row.revision,email:row.payload.client.email,phone:row.payload.client.phone});const jobs=plan.jobs.filter(j=>selected.includes(j.channel));if(plan.issues.some(j=>selected.includes(j.channel)))throw err(400,'Confira o telefone ou e-mail do cliente para o canal escolhido');
   let wa,smtp;
