@@ -1,0 +1,1 @@
+CREATE TABLE gs_fleet_rates(owner_id text NOT NULL,equipment_id text NOT NULL,name text NOT NULL,category text NOT NULL,unit text NOT NULL CHECK(unit IN ('Hora','Diária','Serviço','Unidade')),unit_cents bigint CHECK(unit_cents>0 AND unit_cents<=1000000000),active boolean NOT NULL DEFAULT true,updated_at timestamptz NOT NULL DEFAULT now(),PRIMARY KEY(owner_id,equipment_id));
