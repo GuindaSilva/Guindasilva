@@ -1,3 +1,6 @@
+import {passwordHash,passwordMatches,validEmail} from './domain/accounts.mjs';
+import {connectionRoute,selectUserWa} from './integrations/user-connections.mjs';
+import {randomUUID} from 'node:crypto';
 import {wakgFromEnv} from './integrations/wakg.mjs';
 import {operationalSmtp,configureEmail} from './integrations/config.mjs';
 import {quotePdf} from './domain/quote-pdf.mjs';
@@ -13,7 +16,7 @@ async function body(req){if(!/^application\/json(?:;|$)/i.test(req.headers['cont
 const str=(v,max=200)=>typeof v==='string'?v.trim().slice(0,max):'';
 const uuid=v=>typeof v==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
 const cookie=req=>String(req.headers.cookie||'').split(';').map(s=>s.trim()).find(s=>s.startsWith('gs_session='))?.slice(11);
-function auth(req){const key=cookie(req);const until=sessions.get(key);if(!until||until<Date.now()){sessions.delete(key);throw err(401,'Faça login');}return key;}
+function auth(req){const key=cookie(req);const session=sessions.get(key);if(!session||session.until<Date.now()){sessions.delete(key);throw err(401,'Faça login');}return {key,...session};}
 async function audit(client,action,id){await client.query('INSERT INTO audit_events(action,entity_id) VALUES($1,$2)',[action,id]);}
 async function tx(fn){const c=await pool.connect();try{await c.query('BEGIN');const result=await fn(c);await c.query('COMMIT');return result;}catch(e){await c.query('ROLLBACK');throw e;}finally{c.release();}}
 export async function api(req,res,url,ready){
@@ -24,14 +27,18 @@ export async function api(req,res,url,ready){
    const now=Date.now();for(const [k,v] of attempts)if(v.until<now)attempts.delete(k);
    const key='global';const a=attempts.get(key)||{n:0,until:now+60000};if(a.n>=10)throw err(429,'Tente novamente em um minuto');a.n++;attempts.set(key,a);
    const b=await body(req);
-   if(!timingSafeEqual(digest(String(b.password||'')),digest(process.env.ADMIN_PASSWORD)))throw err(401,'Credencial inválida');
-   attempts.delete(key);for(const [k,v] of sessions)if(v<now)sessions.delete(k);
-   const token=randomBytes(32).toString('hex');sessions.set(token,now+8*3600000);
+   const adminEmail=String(process.env.ADMIN_EMAIL||'').toLowerCase(),email=String(b.email||adminEmail).trim().toLowerCase();let owner='admin',name='Administrador';if(email===adminEmail){if(!timingSafeEqual(digest(String(b.password||'')),digest(process.env.ADMIN_PASSWORD)))throw err(401,'Credencial inválida');}else{const q=await pool.query('SELECT id,name,password_hash FROM gs_users WHERE email=$1',[email]);const user=q.rows[0];if(!user||!await passwordMatches(b.password,user.password_hash))throw err(401,'Credencial inválida');owner=user.id;name=user.name;}
+   attempts.delete(key);for(const [k,v] of sessions)if(v.until<now)sessions.delete(k);
+   const token=randomBytes(32).toString('hex');sessions.set(token,{until:now+8*3600000,owner,name,email});
    res.setHeader('Set-Cookie','gs_session='+token+'; Path=/api; HttpOnly; Secure; SameSite=Strict; Max-Age=28800');return send(res,200,{ok:true});
   }
   if(!ready)throw err(503,'Banco indisponível');
-  const key=auth(req);
-  if(p==='/api/me'&&m==='GET')return send(res,200,{ok:true});
+  const session=auth(req),key=session.key,owner=session.owner;
+  if(p==='/api/me'&&m==='GET')return send(res,200,{ok:true,id:owner,name:session.name,email:session.email,admin:owner==='admin'});
+  if(p.startsWith('/api/user-connections')){const result=await connectionRoute({p,m,owner,readBody:()=>body(req),query:url.searchParams});if(result===null)throw err(404,'Rota não encontrada');return send(res,200,result);}
+  if(p==='/api/users'&&owner==='admin'){if(m==='GET'){const q=await pool.query('SELECT id,email,name,created_at FROM gs_users ORDER BY created_at');return send(res,200,q.rows);}if(m==='POST'){const b=await body(req),email=str(b.email,254).toLowerCase(),name=str(b.name,100);if(!name||!validEmail(email)||email===String(process.env.ADMIN_EMAIL).toLowerCase())throw err(400,'Nome ou e-mail inválido');let hash;try{hash=await passwordHash(b.password);}catch(e){throw err(400,e.message);}try{const q=await pool.query('INSERT INTO gs_users(id,email,name,password_hash) VALUES($1,$2,$3,$4) RETURNING id,email,name',[randomUUID(),email,name,hash]);return send(res,201,q.rows[0]);}catch(e){if(e.code==='23505')throw err(409,'E-mail já cadastrado');throw e;}}}
+  if(p==='/api/logout'&&m==='POST'){sessions.delete(key);res.setHeader('Set-Cookie','gs_session=; Path=/api; HttpOnly; Secure; SameSite=Strict; Max-Age=0');return send(res,200,{ok:true});}
+  if(owner!=='admin'&&p!=='/api/whatsapp/interactive-test')throw err(403,'Acesso restrito ao administrador');
   if(p==='/api/connections/email'&&m==='POST'){const b=await body(req);try{await configureEmail(b);return send(res,200,{ok:true});}catch{throw err(400,'Não foi possível validar o provedor. Confira credenciais, remetente e endereço de teste.');}}
   if(p==='/api/logout'&&m==='POST'){sessions.delete(key);res.setHeader('Set-Cookie','gs_session=; Path=/api; HttpOnly; Secure; SameSite=Strict; Max-Age=0');return send(res,200,{ok:true});}
   if(p==='/api/fleet'&&m==='GET'){const q=await pool.query('SELECT * FROM fleet_equipment ORDER BY created_at DESC LIMIT 500');return send(res,200,q.rows);}
@@ -65,7 +72,7 @@ export async function api(req,res,url,ready){
   }
   if(p==='/api/whatsapp/messages'&&m==='GET'){try{return send(res,200,await wakgFromEnv().messages(String(url.searchParams.get('phone')||'')));}catch{throw err(503,'Não foi possível obter mensagens');}}
   if(p==='/api/whatsapp/send'&&m==='POST'){const b=await body(req),phone=str(b.phone,20),message=str(b.message,4000);if(!message||!/^55[1-9]\\d{9,10}$/.test(phone))throw err(400,'Telefone ou mensagem inválida');try{await wakgFromEnv().sendText(phone,message);return send(res,200,{accepted:true});}catch{throw err(503,'WhatsApp não confirmou o envio');}}
-  if(p==='/api/whatsapp/interactive-test'&&m==='POST'){const b=await body(req);if(b.confirm!==true)throw err(400,'Confirme o envio de teste');const phone=str(b.phone,20),message=str(b.message,1000);if(!/^55[1-9]\d{9,10}$/.test(phone)||!message||!Array.isArray(b.options)||b.options.length<1||b.options.length>10)throw err(400,'Confira destinatário e opções');try{const wa=wakgFromEnv();const session=await wa.session();if(String(session?.data?.status).toUpperCase()!=='CONNECTED')throw Error('Sessão não conectada');await wa.sendButtons(phone,message,b.options);return send(res,200,{accepted:true});}catch{throw err(503,'WhatsApp não confirmou o menu. Confira o pareamento e os botões.');}}
+  if(p==='/api/whatsapp/interactive-test'&&m==='POST'){const b=await body(req);if(b.confirm!==true)throw err(400,'Confirme o envio de teste');const phone=str(b.phone,20),message=str(b.message,1000);if(!/^55[1-9]\d{9,10}$/.test(phone)||!message||!Array.isArray(b.options)||b.options.length<1||b.options.length>10)throw err(400,'Confira destinatário e opções');try{const wa=await selectUserWa(owner,b.connection_id);const session=await wa.session();if(String((session?.data??session)?.status).toUpperCase()!=='CONNECTED')throw Error('Sessão não conectada');await wa.sendButtons(phone,message,b.options);return send(res,200,{accepted:true});}catch{throw err(503,'WhatsApp não confirmou o menu. Confira o pareamento e os botões.');}}
   if(p==='/api/whatsapp/chats'&&m==='GET'){try{return send(res,200,await wakgFromEnv().chats());}catch{throw err(503,'WhatsApp indisponível');}}
   const quoteAction=p.match(/^\/api\/quotes\/([0-9a-f-]+)\/(pdf|send|dispatch)$/i);
   if(quoteAction&&uuid(quoteAction[1])){
