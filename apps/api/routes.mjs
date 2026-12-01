@@ -1,5 +1,5 @@
 import {passwordHash,passwordMatches,validEmail} from './domain/accounts.mjs';
-import {connectionRoute,selectUserWa} from './integrations/user-connections.mjs';
+import {connectionRoute,selectUserWa,userInbox} from './integrations/user-connections.mjs';
 import {randomUUID} from 'node:crypto';
 import {wakgFromEnv} from './integrations/wakg.mjs';
 import {operationalSmtp,configureEmail} from './integrations/config.mjs';
@@ -35,6 +35,7 @@ export async function api(req,res,url,ready){
   if(!ready)throw err(503,'Banco indisponível');
   const session=await auth(req),key=session.key,owner=session.owner;
   if(p==='/api/me'&&m==='GET')return send(res,200,{ok:true,id:owner,name:session.name,email:session.email,admin:owner==='admin'});
+  if(p==='/api/inbox'||p.startsWith('/api/inbox/')){const result=await userInbox({p,m,owner,readBody:()=>body(req),query:url.searchParams});if(result===null)throw err(404,'Rota não encontrada');return send(res,200,result);}
   if(p.startsWith('/api/user-connections')){const result=await connectionRoute({p,m,owner,readBody:()=>body(req),query:url.searchParams});if(result===null)throw err(404,'Rota não encontrada');return send(res,200,result);}
   if(p==='/api/users'&&owner==='admin'){if(m==='GET'){const q=await pool.query('SELECT id,email,name,created_at FROM gs_users ORDER BY created_at');return send(res,200,q.rows);}if(m==='POST'){const b=await body(req),email=str(b.email,254).toLowerCase(),name=str(b.name,100);if(!name||!validEmail(email)||email===String(process.env.ADMIN_EMAIL).toLowerCase())throw err(400,'Nome ou e-mail inválido');let hash;try{hash=await passwordHash(b.password);}catch(e){throw err(400,e.message);}try{const q=await pool.query('INSERT INTO gs_users(id,email,name,password_hash) VALUES($1,$2,$3,$4) RETURNING id,email,name',[randomUUID(),email,name,hash]);return send(res,201,q.rows[0]);}catch(e){if(e.code==='23505')throw err(409,'E-mail já cadastrado');throw e;}}}
   if(p==='/api/logout'&&m==='POST'){await pool.query('DELETE FROM gs_login_sessions WHERE token_hash=$1',[key]);res.setHeader('Set-Cookie','gs_session=; Path=/api; HttpOnly; Secure; SameSite=Strict; Max-Age=0');return send(res,200,{ok:true});}
