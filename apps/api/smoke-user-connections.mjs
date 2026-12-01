@@ -114,6 +114,8 @@ try{
  const demoPaid=await request('/api/sales-quotes/'+demoQuote.id+'/pay','POST',{confirm:true,revision:demoQuote.revision},c1);assert.equal(demoPaid.status,200);
  const demoReceipts=await request('/api/sales-quotes/receipts','GET',undefined,c1);assert.equal((await demoReceipts.json()).receipts.filter(x=>x.is_demo).length,1);
  console.log('Demo catalog smoke passed: 20 rates, 3 x 10 days, demo reaches channel validation, demo payment separated.');
+ const automatic=await request('/api/sales-quotes/'+demoQuote.id+'/send','POST',{confirm:true,revision:demoQuote.revision+1,auto:true},c2);assert.equal(automatic.status,404);
+ console.log('Automatic quote access smoke passed: owner isolation.');
  const noauth=await request('/api/user-connections');assert.equal(noauth.status,401);
  const remove=await request('/api/user-connections/email/'+ids[0]+'/remove','POST',{},c1);assert.equal(remove.status,200);
  const q=await pool.query('SELECT id FROM gs_connections WHERE id=ANY($1::text[])',[ids]);assert.deepEqual(q.rows.map(x=>x.id),[ids[1]]);
