@@ -1,9 +1,11 @@
+import {runRentalQueue} from './domain/rental-route.mjs';
 import http from 'node:http';
 import {readFile} from 'node:fs/promises';
 import {migrate} from './db.mjs';
 import {api} from './routes.mjs';
 import {wakgFromEnv} from './integrations/wakg.mjs';
 let ready=false, gatewayReady=false;
+setInterval(()=>{if(ready)void runRentalQueue();},2000).unref();
 async function checkGateway(){try{const wa=wakgFromEnv();const response=await wa.sessions();if(response?.status!==true||!Array.isArray(response.data))throw Error('Gateway response invalid');let session=response.data.find(x=>x.sessionId===process.env.WAKG_SESSION);if(!session){const created=await wa.createSession();if(created?.status!==true)throw Error('Session creation failed');session=created.data;}gatewayReady=true;console.log('WA-AKG API authenticated; Guindasilva session provisioned; pairing required if disconnected');}catch(e){gatewayReady=false;console.warn('WA-AKG API not ready; retry scheduled',e.status||e.code||'network');setTimeout(checkGateway,30000).unref();}}
 if(process.env.WAKG_API_KEY)void checkGateway();
 if(process.env.DATABASE_URL){
