@@ -1,3 +1,4 @@
+import {automaticQuoteDispatch} from './automatic-quote-dispatch.mjs';
 import {applyFleetRates} from './fleet-rates.mjs';
 import {isDeepStrictEqual} from 'node:util';
 import {pool} from '../db.mjs';
@@ -8,7 +9,7 @@ import {wakgFromEnv} from '../integrations/wakg.mjs';
 import {operationalSmtp} from '../integrations/config.mjs';
 const err=(status,message)=>Object.assign(Error(message),{status});
 async function owned(owner,id){const q=await pool.query('SELECT * FROM gs_sales_quotes WHERE owner_id=$1 AND id=$2 AND deleted_at IS NULL',[owner,id]);if(!q.rowCount)throw err(404,'Orçamento não encontrado');return q.rows[0];}
-const pdfFor=row=>quotePdf({...row.payload,number:row.number,total_cents:Number(row.total_cents),customer_name:row.payload.client.name,customer_email:row.payload.client.email,customer_phone:row.payload.client.phone});
+const pdfFor=row=>quotePdf({...row.payload,number:row.number,created_at:row.created_at?.toISOString?.()||row.created_at,total_cents:Number(row.total_cents),customer_name:row.payload.client.name,customer_email:row.payload.client.email,customer_phone:row.payload.client.phone});
 export async function salesQuoteRoute({p,m,owner,readBody,query}){
  if(p==='/api/sales-quotes/receipts'&&m==='GET'){const q=await pool.query("SELECT p.quote_id,p.revision,p.amount_cents,p.paid_at,q.number,q.payload->>'title' AS title,COALESCE((q.payload->>'is_demo')::boolean,false) AS is_demo FROM gs_quote_payments p JOIN gs_sales_quotes q ON q.id=p.quote_id AND q.owner_id=p.owner_id WHERE p.owner_id=$1 ORDER BY p.paid_at DESC",[owner]);return {receipts:q.rows.map(x=>({...x,amount:Number(x.amount_cents)/100}))};}
  if(p==='/api/sales-quotes/conversation'&&m==='GET'){const connection=query?.get('connection'),jid=query?.get('jid'),phone=String(query?.get('phone')||'').replace(/\D/g,'').replace(/^55(?=\d{10,11}$)/,'');if(!connection||!jid)throw err(400,'Conversa inválida');const conn=await pool.query("SELECT id FROM gs_connections WHERE owner_id=$1 AND id=$2 AND kind='whatsapp'",[owner,connection]);if(!conn.rowCount)throw err(404,'Conexão não encontrada');const q=await pool.query("SELECT * FROM gs_sales_quotes WHERE owner_id=$1 AND deleted_at IS NULL AND ((payload->>'connection'=$2 AND payload->>'jid'=$3) OR ($4<>'' AND regexp_replace(regexp_replace(COALESCE(payload->'client'->>'phone',''),'[^0-9]','','g'),'^55(?=[0-9]{10,11}$)','')=$4)) ORDER BY created_at DESC LIMIT 100",[owner,connection,jid,phone]);return {quotes:q.rows.map(salesQuoteRow)};}
@@ -25,6 +26,7 @@ export async function salesQuoteRoute({p,m,owner,readBody,query}){
  if(action==='dispatch'&&m==='GET'){const q=await pool.query('SELECT channel,state,updated_at FROM quote_dispatch WHERE quote_id=$1 AND revision=$2',[id,String(row.revision)]);return {channels:q.rows};}
  if(action==='send'&&m==='POST'){
   const b=await readBody();if(b.confirm!==true||b.revision!==row.revision)throw err(400,'Confirme a versão e os destinatários');if(process.env.ENABLE_REAL_SEND!=='true')throw err(503,'Envio real desativado');
+  if(b.auto===true)return automaticQuoteDispatch({owner,row,pdfFor});
   const selected=b.channel==='whatsapp'?['whatsapp']:b.channel==='email'?['email']:['whatsapp','email'];
   const plan=planDispatch({quoteId:id,revision:String(row.revision),documentKey:'sales:'+id+':'+row.revision,email:row.payload.client.email,phone:row.payload.client.phone});const jobs=plan.jobs.filter(j=>selected.includes(j.channel));if(plan.issues.some(j=>selected.includes(j.channel)))throw err(400,'Confira o telefone ou e-mail do cliente para o canal escolhido');
   let wa,smtp;
