@@ -12,7 +12,7 @@ export function quotePdf(q){return new Promise((resolve,reject)=>{
  const quoteNo=safe(q.number),issue=date(q.created_at||q.date)||date(new Date().toISOString());
  let y=0,page=0;
  function font(size=10,bold=false,color=ink){doc.font(bold?'Helvetica-Bold':'Helvetica').fontSize(size).fillColor(color);}
- function txt(v,x,t,w,size=10,bold=false,color=ink,align='left'){font(size,bold,color);doc.text(safe(v),x,t,{width:w,align,lineBreak:false});}
+ function txt(v,x,t,w,size=10,bold=false,color=ink,align='left'){font(size,bold,color);const str=safe(v),tw=doc.widthOfString(str),px=align==='right'?x+w-tw:align==='center'?x+(w-tw)/2:x;doc.text(str,px,t,{lineBreak:false});}
  function wrap(v,w,size=10,bold=false){font(size,bold);const out=[];for(const para of safe(v).split(/\r?\n/)){let row='';for(const word of para.split(/\s+/).filter(Boolean)){const test=row?row+' '+word:word;if(doc.widthOfString(test)<=w){row=test;continue;}if(row){out.push(row);row='';}if(doc.widthOfString(word)<=w){row=word;continue;}let piece='';for(const ch of word){if(piece&&doc.widthOfString(piece+ch)>w){out.push(piece);piece='';}piece+=ch;}row=piece;}out.push(row);}return out;}
  function rect(x,t,w,h,fill,stroke=null,r=9){doc.roundedRect(x,t,w,h,r);if(stroke)doc.fillAndStroke(fill,stroke);else doc.fill(fill);}
  function rule(t,x=L,w=C){doc.moveTo(x,t).lineTo(x+w,t).lineWidth(.65).strokeColor(line).stroke();}
