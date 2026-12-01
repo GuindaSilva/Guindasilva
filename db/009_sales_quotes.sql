@@ -1,0 +1,2 @@
+CREATE TABLE gs_sales_quotes(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),owner_id text NOT NULL,number bigint GENERATED ALWAYS AS IDENTITY UNIQUE,revision integer NOT NULL DEFAULT 1,payload jsonb NOT NULL,total_cents bigint NOT NULL CHECK(total_cents>=0),created_at timestamptz NOT NULL DEFAULT now(),updated_at timestamptz NOT NULL DEFAULT now(),deleted_at timestamptz);
+CREATE INDEX gs_sales_quotes_owner ON gs_sales_quotes(owner_id,created_at DESC) WHERE deleted_at IS NULL;
