@@ -11,9 +11,10 @@ export async function prepareQuoteChannel({channel,row,owner,db=pool,waFactory=w
  for(const c of q.rows){try{const wa=waFactory(c.gateway_session),s=await wa.session();if(['CONNECTED','OPEN'].includes(String((s.data??s).status).toUpperCase()))return (recipient,pdf,filename,message)=>wa.sendPdf(recipient,pdf,filename,message);}catch{}}
  throw Error(preferred?'WhatsApp da conversa indisponível.':'Nenhum WhatsApp conectado.');
 }
-export async function automaticQuoteDispatch({owner,row,pdfFor,db=pool,prepare=prepareQuoteChannel}){
+export async function automaticQuoteDispatch({owner,row,pdfFor,db=pool,prepare=prepareQuoteChannel,resendId=null}){
  if(process.env.ENABLE_REAL_SEND!=='true')throw err(503,'Envio real desativado');
- const id=row.id,revision=String(row.revision),channels=['whatsapp','email'],plan=planDispatch({quoteId:id,revision,documentKey:'sales:'+id+':'+revision,email:row.payload.client.email,phone:row.payload.client.phone});
+ if(resendId!==null&&(typeof resendId!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(resendId)))throw err(400,'Identificador de reenvio inválido');
+ const id=row.id,revision=String(row.revision)+(resendId?':resend:'+resendId.toLowerCase():''),channels=['whatsapp','email'],plan=planDispatch({quoteId:id,revision,documentKey:'sales:'+id+':'+revision,email:row.payload.client.email,phone:row.payload.client.phone});
  const jobs=new Map(plan.jobs.map(j=>[j.channel,j])),results=new Map(),ready=new Map();
  const prior=await db.query('SELECT channel,state,recipient FROM quote_dispatch WHERE quote_id=$1 AND revision=$2',[id,revision]);
  // A channel accepted, still processing or with uncertain outcome is never retried automatically.
