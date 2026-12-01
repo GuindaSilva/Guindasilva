@@ -1,0 +1,2 @@
+CREATE TABLE IF NOT EXISTS gs_appointments (id uuid PRIMARY KEY DEFAULT gen_random_uuid(),owner_id text NOT NULL,title text NOT NULL,kind text NOT NULL CHECK (kind IN ('Reunião','Ligação','Retorno','Visita','Outro')),date date NOT NULL,time time,contact_name text NOT NULL DEFAULT '',notes text NOT NULL DEFAULT '',connection text NOT NULL DEFAULT '',jid text NOT NULL DEFAULT '',phone text NOT NULL DEFAULT '',created_at timestamptz NOT NULL DEFAULT now());
+CREATE INDEX IF NOT EXISTS gs_appointments_owner_date ON gs_appointments(owner_id,date);

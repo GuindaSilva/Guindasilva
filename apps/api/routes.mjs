@@ -42,6 +42,18 @@ export async function api(req,res,url,ready){
   if(!ready)throw err(503,'Banco indisponível');
   const session=await auth(req),key=session.key,owner=session.owner;
   if(p==='/api/me'&&m==='GET')return send(res,200,{ok:true,id:owner,name:session.name,email:session.email,admin:owner==='admin'});
+
+  if(p==='/api/appointments'){
+   if(m==='GET'){const q=await pool.query("SELECT id,title,kind,date::text AS date,COALESCE(to_char(time,'HH24:MI'),'') AS time,contact_name,notes,connection,jid,phone FROM gs_appointments WHERE owner_id=$1 ORDER BY date,time NULLS LAST,id",[owner]);return send(res,200,{appointments:q.rows});}
+   if(m!=='POST')throw err(405,'Método não permitido');
+   const b=await body(req,8192);if(b.id&&!uuid(b.id))throw err(400,'Compromisso inválido');
+   if(b.action==='delete'){if(!b.id)throw err(400,'Compromisso inválido');const q=await pool.query('DELETE FROM gs_appointments WHERE id=$1 AND owner_id=$2',[b.id,owner]);if(!q.rowCount)throw err(404,'Compromisso não encontrado');return send(res,200,{ok:true});}
+   const title=str(b.title,160),kind=str(b.kind,30),day=str(b.date,10),time=str(b.time,5);
+   if(!title||!['Reunião','Ligação','Retorno','Visita','Outro'].includes(kind)||!/^\d{4}-\d{2}-\d{2}$/.test(day)||!Number.isFinite(Date.parse(day))||new Date(day).toISOString().slice(0,10)!==day||(time&&!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)))throw err(400,'Preencha título, tipo, data e horário válidos');
+   const values=[owner,title,kind,day,time||null,str(b.contact_name,160),str(b.notes,2000),str(b.connection,100),str(b.jid,200),str(b.phone,30)];
+   if(b.id){const q=await pool.query('UPDATE gs_appointments SET title=$2,kind=$3,date=$4,time=$5,contact_name=$6,notes=$7,connection=$8,jid=$9,phone=$10 WHERE owner_id=$1 AND id=$11 RETURNING id',[...values,b.id]);if(!q.rowCount)throw err(404,'Compromisso não encontrado');return send(res,200,{id:q.rows[0].id});}
+   const q=await pool.query('INSERT INTO gs_appointments(owner_id,title,kind,date,time,contact_name,notes,connection,jid,phone) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id',values);return send(res,201,{id:q.rows[0].id});
+  }
   if(p.startsWith('/api/rental-flow/')||p==='/api/workflows'||p.startsWith('/api/workflows/')){const result=await rentalRoute({p,m,owner,readBody:()=>body(req),query:url.searchParams});if(!result)throw err(404,'Rota não encontrada');return send(res,200,result);}
   if(p==='/api/fleet-rates')return send(res,200,await fleetRatesRoute({m,owner,readBody:()=>body(req)}));
   if(p==='/api/finance'||p.startsWith('/api/finance/')){const result=await financeRoute({p,m,owner,readBody:()=>body(req)});if(!result)throw err(404,'Rota não encontrada');return send(res,200,result);}
