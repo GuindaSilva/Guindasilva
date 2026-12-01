@@ -19,7 +19,7 @@ try{
  const base='http://127.0.0.1:'+server.address().port;
  async function request(path,method='GET',data,cookie){return fetch(base+path,{method,headers:{...(data===undefined?{}:{'content-type':'application/json'}),...(cookie?{cookie}:{})},body:data===undefined?undefined:JSON.stringify(data)});}
  const login=async i=>{const r=await request('/api/login','POST',{email:emails[i],password});assert.equal(r.status,200);return r.headers.get('set-cookie').split(';')[0];};
- const c1=await login(0),c2=await login(1);
+ const c1=await login(0),c2=await login(1);const stored=await pool.query('SELECT token_hash,expires_at FROM gs_login_sessions WHERE owner_id=ANY($1::text[])',[owners]);assert.equal(stored.rowCount,2);assert.ok(stored.rows.every(x=>new Date(x.expires_at).getTime()>Date.now()+29*86400000&&!c1.includes(x.token_hash)&&!c2.includes(x.token_hash)));
  for(const [i,c] of [[0,c1],[1,c2]]){
   const me=await request('/api/me','GET',undefined,c);assert.equal((await me.json()).id,owners[i]);
   const list=await request('/api/user-connections','GET',undefined,c);assert.equal(list.status,200);const rows=await list.json();assert.deepEqual(rows.email.map(x=>x.id),[ids[i]]);assert.equal(rows.whatsapp.length,0);
@@ -30,4 +30,4 @@ try{
  const remove=await request('/api/user-connections/email/'+ids[0]+'/remove','POST',{},c1);assert.equal(remove.status,200);
  const q=await pool.query('SELECT id FROM gs_connections WHERE id=ANY($1::text[])',[ids]);assert.deepEqual(q.rows.map(x=>x.id),[ids[1]]);
  console.log('User connection integration smoke passed: independent login, lists, ownership, unauthorized access, own removal.');
-}finally{if(server)await new Promise(resolve=>server.close(resolve));await pool.query('DELETE FROM gs_connections WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_users WHERE id=ANY($1::text[])',[owners]);await pool.end();}
+}finally{if(server)await new Promise(resolve=>server.close(resolve));await pool.query('DELETE FROM gs_login_sessions WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_connections WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_users WHERE id=ANY($1::text[])',[owners]);await pool.end();}
