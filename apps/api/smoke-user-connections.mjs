@@ -39,6 +39,17 @@ try{
  const dup=await request('/api/sales-quotes/'+quote.id+'/duplicate','POST',{},c1);assert.equal(dup.status,200);assert.notEqual((await dup.json()).id,quote.id);
  const removeQuote=await request('/api/sales-quotes/'+quote.id+'/delete','POST',{},c1);assert.equal(removeQuote.status,200);
  console.log('Sales quote smoke passed: create, totals, isolation, PDF, unchanged revision, duplicate, delete.');
+ const rate={equipment_id:'test-fleet',name:'Guindaste de teste',category:'Hidráulico',unit:'Diária',unit_cents:150000,active:true};
+ const rateSave=await request('/api/fleet-rates','POST',rate,c1);assert.equal(rateSave.status,200);
+ const rateList=await request('/api/fleet-rates','GET',undefined,c1);assert.equal((await rateList.json()).rates[0].unit_cents,'150000');
+ const otherRates=await request('/api/fleet-rates','GET',undefined,c2);assert.deepEqual((await otherRates.json()).rates,[]);
+ const equipQuote={...example,items:[{equipment_id:rate.equipment_id,description:rate.name,unit:rate.unit,quantity:3,unit_cents:rate.unit_cents}],discountType:'',discount:0};
+ const wrongRate=await request('/api/sales-quotes','POST',{...equipQuote,items:[{...equipQuote.items[0],unit_cents:1}]},c1);assert.equal(wrongRate.status,409);
+ const foreignRate=await request('/api/sales-quotes','POST',equipQuote,c2);assert.equal(foreignRate.status,400);
+ const resultEquip=await request('/api/sales-quotes','POST',equipQuote,c1);assert.equal(resultEquip.status,200);const equipmentQuote=await resultEquip.json();assert.equal(equipmentQuote.total,4500);assert.equal(equipmentQuote.items[0].equipment_id,rate.equipment_id);
+ const changeRate=await request('/api/fleet-rates','POST',{...rate,unit_cents:200000},c1);assert.equal(changeRate.status,200);
+ const savedRate=await request('/api/sales-quotes/'+equipmentQuote.id,'POST',{...equipQuote,revision:equipmentQuote.revision,items:[{...equipQuote.items[0],quantity:4}]},c1);assert.equal(savedRate.status,200);assert.equal((await savedRate.json()).total,6000);
+ console.log('Fleet rates smoke passed: owner isolation, price validation, equipment selection, quantity calculation and historical quote rate.');
  const noauth=await request('/api/user-connections');assert.equal(noauth.status,401);
  const remove=await request('/api/user-connections/email/'+ids[0]+'/remove','POST',{},c1);assert.equal(remove.status,200);
  const q=await pool.query('SELECT id FROM gs_connections WHERE id=ANY($1::text[])',[ids]);assert.deepEqual(q.rows.map(x=>x.id),[ids[1]]);
@@ -49,4 +60,4 @@ try{
  let active=0,loaded=0,chats=0,history=0,errors=0;
  for(const {owner_id:owner} of existing.rows){try{const x=await userInbox({p:'/api/inbox',m:'GET',owner});for(const c of x.connections.filter(c=>c.status==='connected')){active++;try{const list=await userInbox({p:'/api/inbox/'+c.id+'/chats',m:'GET',owner});loaded++;chats+=list.chats.length;if(list.chats.length){const messages=await userInbox({p:'/api/inbox/'+c.id+'/messages',m:'GET',owner,query:new URLSearchParams({jid:list.chats[0].jid})});history+=messages.messages.length;}}catch{errors++;}}}catch{errors++;}}
  console.log('Live inbox check: active='+active+' loaded='+loaded+' conversations='+chats+' history_sample='+history+' errors='+errors);
-}finally{if(server)await new Promise(resolve=>server.close(resolve));await pool.query('DELETE FROM gs_sales_quotes WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_login_sessions WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_connections WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_users WHERE id=ANY($1::text[])',[owners]);await pool.end();}
+}finally{if(server)await new Promise(resolve=>server.close(resolve));await pool.query('DELETE FROM gs_fleet_rates WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_sales_quotes WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_login_sessions WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_connections WHERE owner_id=ANY($1::text[])',[owners]);await pool.query('DELETE FROM gs_users WHERE id=ANY($1::text[])',[owners]);await pool.end();}
