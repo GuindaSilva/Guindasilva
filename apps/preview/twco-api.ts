@@ -70,6 +70,17 @@ async function modelPhoto(model){
  try{const x=await cached;return new Response(x.bytes,{headers:{"Content-Type":x.type,"Cache-Control":"private, max-age=86400","X-Content-Type-Options":"nosniff"}})}
  catch(err){modelPhotoCache.delete(model);console.error("TWCO model photo unavailable",model,err?.message);return new Response("Foto indisponível",{status:502})}
 }
+const fipeCatalogCache=new Map();
+async function fipeCatalog(path){
+ const old=fipeCatalogCache.get(path);
+ if(old&&old.until>Date.now())return old.data;
+ const r=await fetch("https://fipe.parallelum.com.br/api/v2/cars/"+path,{signal:AbortSignal.timeout(6500),headers:{"Accept":"application/json"}});
+ if(!r.ok)throw Error("Catalog unavailable");
+ const data=await r.json();
+ if(!Array.isArray(data)||data.length>10000||!data.every(x=>typeof x.name==="string"&&/^\d+$/.test(String(x.code))))throw Error("Invalid catalog");
+ const list=data.map(x=>({code:String(x.code),name:x.name}));
+ fipeCatalogCache.set(path,{until:Date.now()+86400000,data:list});return list;
+}
 export async function twcoApi(req:Request){
  const path=new URL(req.url).pathname.slice("/twco/api/".length);
  if(req.method==="POST"&&req.headers.get("origin")!=="https://guindasilva-testes-production.up.railway.app")return reply({error:"Origem inválida"},403);
@@ -84,6 +95,12 @@ export async function twcoApi(req:Request){
  }
  if(path==="logout"&&req.method==="POST")return reply({ok:true},200,{"Set-Cookie":cookie("")});
  if(!authenticated(req))return reply({error:"Acesso necessário"},401);
+ if(req.method==="GET"&&(path==="car-brands"||path==="car-models")){
+  const brand=new URL(req.url).searchParams.get("brand")||"";
+  if(path==="car-models"&&!/^\d{1,5}$/.test(brand))return reply({error:"Marca inválida"},400);
+  try{return reply({items:await fipeCatalog(path==="car-brands"?"brands":"brands/"+brand+"/models")})}
+  catch{return reply({error:"Catálogo externo temporariamente indisponível"},503)}
+ }
  if(path==="model-photo"&&req.method==="GET")return await modelPhoto(new URL(req.url).searchParams.get("model")||"");
  await initialize();
  if(path==="state"&&req.method==="GET"){const [row]=await sql`SELECT revision,state::text AS state FROM twco_app_state WHERE id=1`;return reply(stateResponse(row))}
