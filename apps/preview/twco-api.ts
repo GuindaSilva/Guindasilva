@@ -25,6 +25,7 @@ function valid(state){
  if(!state.orders.every(o=>plain(o)&&typeof o.id==="string"&&state.vehicles.some(v=>v.id===o.vehicle)&&Number.isInteger(o.stage)&&o.stage>=0&&o.stage<=6&&Array.isArray(o.items)&&Array.isArray(o.findings)&&Array.isArray(o.events)&&o.items.every(x=>plain(x)&&typeof x.description==="string"&&Number.isSafeInteger(x.cents)&&x.cents>=0&&x.cents<=1e10)&&o.findings.every(f=>plain(f)&&typeof f.description==="string"&&(!f.photo||typeof f.photo==="string"&&f.photo.length<=1400000&&/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/]+=*$/.test(f.photo)))&&(o.stage!==6||o.paid===o.items.reduce((n,x)=>n+x.cents,0))))return false;
  for(const k of ["clients","vehicles","orders"])if(new Set(state[k].map(x=>x.id)).size!==state[k].length)return false;
  if(new Set(state.vehicles.map(x=>x.plate)).size!==state.vehicles.length)return false;
+ if(!state.vehicles.every(v=>(v.photo===undefined||v.photo===""||typeof v.photo==="string"&&v.photo.length<=1000000&&/^data:image\/(jpeg|png|webp);base64,[a-z0-9+/=]+$/i.test(v.photo))&&(v.kmUpdatedAt===undefined||typeof v.kmUpdatedAt==="string"&&!isNaN(Date.parse(v.kmUpdatedAt)))))return false;
  if(state.appointments!==undefined){
   if(!Array.isArray(state.appointments)||state.appointments.length>3000)return false;
   const ids=new Set(),linked=new Set(),active=new Set();
@@ -49,6 +50,25 @@ function stateResponse(row){
  if(!Number.isSafeInteger(revision)||revision<0)throw Error("Invalid revision");
  return {revision,state:decodeState(row.state)};
 }
+const modelPhotoFiles=new Map(Object.entries({"Volkswagen Polo 2022":"Volkswagen Polo VI 1.0 TSI (2022) (52721947891).jpg","Honda HR-V 2020":"2020 Honda HR-V EX 1.8L AWD, 1.4.20.jpg","Toyota Corolla 2021":"2021 Toyota Corolla LE, front right, 07-13-2024.jpg","Hyundai HB20 2023":"2023 Hyundai HB20 1.0 T-GDi Platinum Plus (Brazil) front view 02.png","Jeep Renegade 2020":"Jeep Renegade.jpg","Chevrolet Onix 2022":"2022 Chevrolet Onix 1.2 LT hatchback.jpg","Fiat Argo 2021":"Frente Fiat Argo 1.0 2022.jpg","Nissan Kicks 2023":"Nissan Kicks 1.6 Exclusive 2022.jpg","Ford Ka 2019":"2020 Ford Ka 1.5 SEL, front view (Brazil).jpg","Honda Civic 2020":"2019-2021HondaCivicSedan.jpg","Volkswagen T-Cross 2022":"Volkswagen T-Cross 1.5 TSI R-Line (2022) (52925157487).jpg","Renault Duster 2021":"Renault Duster (51658579574).jpg","Fiat Toro 2022":"2022 Fiat Toro 2.0 Multijet Volcano.jpg"}));
+const modelPhotoCache=new Map();
+async function modelPhoto(model){
+ const file=modelPhotoFiles.get(model);
+ if(!file)return new Response("Foto não encontrada",{status:404});
+ let cached=modelPhotoCache.get(model);
+ if(!cached){
+  const name=file.replaceAll(" ","_"),hash=createHash("md5").update(name).digest("hex"),encoded=encodeURIComponent(name),base="https://upload.wikimedia.org/wikipedia/commons/thumb/"+hash[0]+"/"+hash.slice(0,2)+"/"+encoded+"/";
+  cached=(async()=>{
+   const response=await fetch(base+"500px-"+encoded,{headers:{"User-Agent":"TWCoVehicleReference/1.0 (contact: https://tweco.com.br)"},signal:AbortSignal.timeout(12000)});
+   const type=(response.headers.get("content-type")||"").split(";")[0];
+   if(!response.ok||!["image/jpeg","image/png","image/webp"].includes(type))throw Error("Image unavailable "+response.status);
+   const bytes=await response.arrayBuffer();if(bytes.byteLength>3000000||bytes.byteLength===0)throw Error("Invalid image size");
+   return {bytes,type};
+  })();modelPhotoCache.set(model,cached);
+ }
+ try{const x=await cached;return new Response(x.bytes,{headers:{"Content-Type":x.type,"Cache-Control":"private, max-age=86400","X-Content-Type-Options":"nosniff"}})}
+ catch(err){modelPhotoCache.delete(model);console.error("TWCO model photo unavailable",model,err?.message);return new Response("Foto indisponível",{status:502})}
+}
 export async function twcoApi(req:Request){
  const path=new URL(req.url).pathname.slice("/twco/api/".length);
  if(req.method==="POST"&&req.headers.get("origin")!=="https://guindasilva-testes-production.up.railway.app")return reply({error:"Origem inválida"},403);
@@ -63,6 +83,7 @@ export async function twcoApi(req:Request){
  }
  if(path==="logout"&&req.method==="POST")return reply({ok:true},200,{"Set-Cookie":cookie("")});
  if(!authenticated(req))return reply({error:"Acesso necessário"},401);
+ if(path==="model-photo"&&req.method==="GET")return await modelPhoto(new URL(req.url).searchParams.get("model")||"");
  await initialize();
  if(path==="state"&&req.method==="GET"){const [row]=await sql`SELECT revision,state::text AS state FROM twco_app_state WHERE id=1`;return reply(stateResponse(row))}
  if(path==="state"&&req.method==="POST"){
