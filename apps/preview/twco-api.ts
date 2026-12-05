@@ -1,4 +1,5 @@
 import { SQL } from "bun";
+import {isDeepStrictEqual} from "node:util";
 import {createHmac,timingSafeEqual,randomBytes,createHash} from "node:crypto";
 const password=Bun.env.TWCO_ACCESS_PASSWORD||"";
 const sql=new SQL(Bun.env.TWCO_DATABASE_URL||"postgres://invalid:invalid@localhost:5432/invalid",{max:3,connectionTimeout:5});
@@ -26,6 +27,17 @@ function valid(state){
  if(new Set(state.vehicles.map(x=>x.plate)).size!==state.vehicles.length)return false;
  return true;
 }
+function decodeState(value){
+ for(let i=0;i<3&&typeof value==="string";i++)value=JSON.parse(value);
+ if(!valid(value))throw Error("Invalid workshop state");
+ return value;
+}
+function stateResponse(row){
+ if(!row)throw Error("Missing workshop state");
+ const revision=Number(row.revision);
+ if(!Number.isSafeInteger(revision)||revision<0)throw Error("Invalid revision");
+ return {revision,state:decodeState(row.state)};
+}
 export async function twcoApi(req:Request){
  const path=new URL(req.url).pathname.slice("/twco/api/".length);
  if(req.method==="POST"&&req.headers.get("origin")!=="https://guindasilva-testes-production.up.railway.app")return reply({error:"Origem inválida"},403);
@@ -41,16 +53,17 @@ export async function twcoApi(req:Request){
  if(path==="logout"&&req.method==="POST")return reply({ok:true},200,{"Set-Cookie":cookie("")});
  if(!authenticated(req))return reply({error:"Acesso necessário"},401);
  await initialize();
- if(path==="state"&&req.method==="GET"){const [row]=await sql`SELECT revision,state FROM twco_app_state WHERE id=1`;return reply(row)}
+ if(path==="state"&&req.method==="GET"){const [row]=await sql`SELECT revision,state::text AS state FROM twco_app_state WHERE id=1`;return reply(stateResponse(row))}
  if(path==="state"&&req.method==="POST"){
   if(Number(req.headers.get("content-length")||0)>15000000)return reply({error:"Limite de armazenamento excedido"},413);
   const raw=await req.text();if(raw.length>15000000)return reply({error:"Limite de armazenamento excedido"},413);
   const {revision,state}=JSON.parse(raw);if(!Number.isInteger(revision)||!valid(state))return reply({error:"Cadastro inválido"},400);
   return await sql.begin(async tx=>{
-   const [old]=await tx`SELECT revision,state FROM twco_app_state WHERE id=1 FOR UPDATE`;
-   if(old.revision!==revision)return reply({error:"Os dados foram alterados em outra sessão. Atualize e tente novamente."},409);
-   for(const o of old.state.orders){const n=state.orders.find(x=>x.id===o.id);if(!n||n.stage<o.stage||n.stage>o.stage+1||(o.stage===6&&JSON.stringify(n)!==JSON.stringify(o)))return reply({error:"Alteração de ordem finalizada ou etapa inválida"},409)}
-   const [row]=await tx`UPDATE twco_app_state SET state=${JSON.stringify(state)}::jsonb,revision=revision+1,updated_at=now() WHERE id=1 RETURNING revision,state`;return reply(row);
+   const [old]=await tx`SELECT revision,state::text AS state FROM twco_app_state WHERE id=1 FOR UPDATE`;
+   const previous=stateResponse(old);
+   if(previous.revision!==revision)return reply({error:"Os dados foram alterados em outra sessão. Atualize e tente novamente."},409);
+   for(const o of previous.state.orders){const n=state.orders.find(x=>x.id===o.id);if(!n||n.stage<o.stage||n.stage>o.stage+1||(o.stage===6&&!isDeepStrictEqual(n,o)))return reply({error:"Alteração de ordem finalizada ou etapa inválida"},409)}
+   const [row]=await tx`UPDATE twco_app_state SET state=${JSON.stringify(state)}::jsonb,revision=revision+1,updated_at=now() WHERE id=1 RETURNING revision,state::text AS state`;return reply(stateResponse(row));
   });
  }
  return reply({error:"Rota inválida"},404);
