@@ -18,6 +18,7 @@ const cookie=x=>"twco_session="+x+"; Path=/twco; HttpOnly; Secure; SameSite=Stri
 function authenticated(req){const t=req.headers.get("cookie")?.match(/(?:^|; *)twco_session=([^;]+)/)?.[1]||"";const [exp,nonce,signature]=t.split(".");return !!(signature&&nonce&&Number(exp)>Date.now()&&equal(sig(exp+"."+nonce),signature))}
 let failures=0,windowEnd=0;
 const plain=x=>x&&typeof x==="object"&&!Array.isArray(x);
+function validQuoteSettings(x){return plain(x)&&["company","cnpj","phone","email","address","website","payment","validity","terms","start","end"].every(k=>typeof (x[k]??"")==="string"&&(x[k]??"").length<=2000)&&(!x.logo||typeof x.logo==="string"&&x.logo.length<=500000&&/^data:image\/jpeg;base64,[A-Za-z0-9+/]+=*$/.test(x.logo)&&Number.isInteger(x.logoWidth)&&x.logoWidth>0&&x.logoWidth<=1000&&Number.isInteger(x.logoHeight)&&x.logoHeight>0&&x.logoHeight<=1000)}
 function valid(state){
  if(!plain(state)||!["clients","vehicles","orders","catalog","messages"].every(k=>Array.isArray(state[k])&&state[k].length<=3000))return false;
  if(!state.clients.every(c=>plain(c)&&typeof c.id==="string"&&typeof c.name==="string"&&c.name.trim()&&c.name.length<=200))return false;
@@ -27,6 +28,15 @@ function valid(state){
  if(new Set(state.vehicles.map(x=>x.plate)).size!==state.vehicles.length)return false;
  if(!state.vehicles.every(v=>(v.photo===undefined||v.photo===""||typeof v.photo==="string"&&v.photo.length<=1000000&&/^data:image\/(jpeg|png|webp);base64,[a-z0-9+/=]+$/i.test(v.photo))&&(v.kmUpdatedAt===undefined||typeof v.kmUpdatedAt==="string"&&!isNaN(Date.parse(v.kmUpdatedAt)))))return false;
  if(!state.vehicles.every(v=>v.referencePhoto===undefined||typeof v.referencePhoto==="string"&&v.referencePhoto.length<=700000&&/^data:image\/(jpeg|png|webp);base64,[a-z0-9+/=]+$/i.test(v.referencePhoto)))return false;
+ if(state.quoteSettings!==undefined&&!validQuoteSettings(state.quoteSettings))return false;
+ if(state.quotes!==undefined){
+  if(!Array.isArray(state.quotes)||state.quotes.length>3000)return false;
+  const ids=new Set();
+  for(const q of state.quotes){
+   if(!plain(q)||typeof q.id!=="string"||ids.has(q.id)||!state.vehicles.some(v=>v.id===q.vehicle)||!Number.isSafeInteger(q.number)||q.number<1||typeof q.complaint!=="string"||!q.complaint.trim()||q.complaint.length>500||typeof q.createdAt!=="string"||isNaN(Date.parse(q.createdAt))||!Array.isArray(q.items)||q.items.length<1||q.items.length>100||!q.items.every(x=>plain(x)&&typeof x.description==="string"&&x.description.trim()&&x.description.length<=500&&Number.isInteger(x.quantity)&&x.quantity>=1&&x.quantity<=1000&&Number.isSafeInteger(x.unitCents)&&x.unitCents>=0&&x.unitCents<=1e8&&x.cents===x.quantity*x.unitCents&&["Peça","Serviço","Outro"].includes(x.kind))||!Array.isArray(q.findings)||q.findings.length>1||!q.findings.every(x=>plain(x)&&typeof x.description==="string"&&x.description.length<=5000)||!validQuoteSettings(q.commercial)||typeof q.clientId!=="string"||!state.vehicles.some(v=>v.id===q.vehicle&&v.client===q.clientId)||typeof q.customerName!=="string"||q.customerName.length>200||typeof q.customerPhone!=="string"||q.customerPhone.length>30||typeof q.customerCpf!=="string"||q.customerCpf.length>30||typeof q.vehicleName!=="string"||q.vehicleName.length>500||typeof q.vehiclePlate!=="string"||q.vehiclePlate.length>10||typeof q.vehicleMileage!=="string"||q.vehicleMileage.length>100)return false;
+   ids.add(q.id)
+  }
+ }
  if(state.appointments!==undefined){
   if(!Array.isArray(state.appointments)||state.appointments.length>3000)return false;
   const ids=new Set(),linked=new Set(),active=new Set();
