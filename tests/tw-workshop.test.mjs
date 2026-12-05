@@ -1,0 +1,7 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {assertTransition,normalizePlate,normalizeItems,paymentPlan} from '../apps/api/domain/tw-workshop.mjs';
+test('fluxo completo da oficina',()=>{const s=['received','inspection','awaiting_approval','approved','in_service','ready','paid'];for(let i=1;i<s.length;i++)assert.doesNotThrow(()=>assertTransition(s[i-1],s[i]));assert.throws(()=>assertTransition('inspection','paid'));assert.throws(()=>assertTransition('paid','received'));});
+test('placa Mercosul e antiga',()=>{assert.equal(normalizePlate('abc-1d23'),'ABC1D23');assert.equal(normalizePlate('abc-1234'),'ABC1234');assert.throws(()=>normalizePlate('teste'));});
+test('total em centavos',()=>{assert.deepEqual(normalizeItems([{description:'Óleo',kind:'part',quantity:4,unit_cents:5000},{description:'Serviço',kind:'service',quantity:1,unit_cents:8000}]).total_cents,28000);assert.throws(()=>normalizeItems([{description:'x',kind:'part',quantity:1,unit_cents:-1}]));});
+test('pagamento vinculado à versão aprovada',()=>{const o={id:'a',number:2,status:'ready'},q={order_id:'a',status:'approved',total_cents:'28000'};assert.equal(paymentPlan(o,q,'Pix').amount_cents,28000);assert.throws(()=>paymentPlan(o,{...q,status:'draft'},'Pix'));assert.throws(()=>paymentPlan(o,{...q,order_id:'b'},'Pix'));assert.equal(paymentPlan({...o,status:'paid'},q,'Pix').alreadyPaid,true);});
