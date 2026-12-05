@@ -3,7 +3,7 @@ import {isDeepStrictEqual} from "node:util";
 import {createHmac,timingSafeEqual,randomBytes,createHash} from "node:crypto";
 const password=Bun.env.TWCO_ACCESS_PASSWORD||"";
 const sql=new SQL(Bun.env.TWCO_DATABASE_URL||"postgres://invalid:invalid@localhost:5432/invalid",{max:3,connectionTimeout:5});
-const initial={clients:[],vehicles:[],orders:[],catalog:[],messages:[]};
+const initial={clients:[],vehicles:[],orders:[],catalog:[],messages:[],appointments:[]};
 const reply=(x,status=200,headers={})=>Response.json(x,{status,headers:{"Cache-Control":"no-store",...headers}});
 let init;
 async function initialize(){
@@ -25,6 +25,17 @@ function valid(state){
  if(!state.orders.every(o=>plain(o)&&typeof o.id==="string"&&state.vehicles.some(v=>v.id===o.vehicle)&&Number.isInteger(o.stage)&&o.stage>=0&&o.stage<=6&&Array.isArray(o.items)&&Array.isArray(o.findings)&&Array.isArray(o.events)&&o.items.every(x=>plain(x)&&typeof x.description==="string"&&Number.isSafeInteger(x.cents)&&x.cents>=0&&x.cents<=1e10)&&o.findings.every(f=>plain(f)&&typeof f.description==="string"&&(!f.photo||typeof f.photo==="string"&&f.photo.length<=1400000&&/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/]+=*$/.test(f.photo)))&&(o.stage!==6||o.paid===o.items.reduce((n,x)=>n+x.cents,0))))return false;
  for(const k of ["clients","vehicles","orders"])if(new Set(state[k].map(x=>x.id)).size!==state[k].length)return false;
  if(new Set(state.vehicles.map(x=>x.plate)).size!==state.vehicles.length)return false;
+ if(state.appointments!==undefined){
+  if(!Array.isArray(state.appointments)||state.appointments.length>3000)return false;
+  const ids=new Set(),linked=new Set(),active=new Set();
+  for(const a of state.appointments){
+   if(!plain(a)||typeof a.id!=="string"||ids.has(a.id)||!state.vehicles.some(v=>v.id===a.vehicle)||typeof a.date!=="string"||!/^\d{4}-\d{2}-\d{2}$/.test(a.date)||isNaN(Date.parse(a.date))||new Date(a.date).toISOString().slice(0,10)!==a.date||typeof a.time!=="string"||!/^([01]\d|2[0-3]):[0-5]\d$/.test(a.time)||typeof a.reason!=="string"||!a.reason.trim()||a.reason.length>500||!["waiting","confirmed","arrived","cancelled"].includes(a.status))return false;
+   ids.add(a.id);
+   if(a.status==="waiting"||a.status==="confirmed"){const k=a.vehicle+"|"+a.date+"|"+a.time;if(active.has(k))return false;active.add(k)}
+   if(a.status==="arrived"){if(typeof a.orderId!=="string"||linked.has(a.orderId)||!state.orders.some(o=>o.id===a.orderId&&o.vehicle===a.vehicle))return false;linked.add(a.orderId)}
+   else if(a.orderId)return false;
+  }
+ }
  return true;
 }
 function decodeState(value){
@@ -62,6 +73,8 @@ export async function twcoApi(req:Request){
    const [old]=await tx`SELECT revision,state::text AS state FROM twco_app_state WHERE id=1 FOR UPDATE`;
    const previous=stateResponse(old);
    if(previous.revision!==revision)return reply({error:"Os dados foram alterados em outra sessão. Atualize e tente novamente."},409);
+   for(const a of previous.state.appointments||[]){const n=(state.appointments||[]).find(x=>x.id===a.id);if(!n||a.vehicle!==n.vehicle||((a.status==="arrived"||a.status==="cancelled")&&!isDeepStrictEqual(a,n)))return reply({error:"Agendamento finalizado ou cancelado não pode ser alterado."},409)}
+
    for(const o of previous.state.orders){const n=state.orders.find(x=>x.id===o.id);if(!n||n.stage<o.stage||n.stage>o.stage+1||(o.stage===6&&!isDeepStrictEqual(n,o)))return reply({error:"Alteração de ordem finalizada ou etapa inválida"},409)}
    const [row]=await tx`UPDATE twco_app_state SET state=${JSON.stringify(state)}::jsonb,revision=revision+1,updated_at=now() WHERE id=1 RETURNING revision,state::text AS state`;return reply(stateResponse(row));
   });
