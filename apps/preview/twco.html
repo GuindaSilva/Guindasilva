@@ -487,6 +487,46 @@ body[data-public-page="android-download"] #tw-public{background:#031710;color:#f
 #dlg.payment-fit.pay-unified-overflow:not(.pickup-fit) .pay-method-list,#dlg.payment-fit.pay-unified-overflow:not(.pickup-fit) .pay-checklist{overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin}
 @media(max-height:650px){#dlg.payment-fit:not(.pickup-fit){max-height:calc(100dvh - 12px);padding:10px 14px}#dlg.payment-fit:not(.pickup-fit)>.payment-wizard{gap:8px}#dlg.payment-fit:not(.pickup-fit) .pay-value-card{padding:9px 11px;gap:6px}#dlg.payment-fit:not(.pickup-fit) .registration-progress{padding-bottom:8px}}
 @media(max-width:480px){#dlg.payment-fit:not(.pickup-fit){width:calc(100vw - 12px);padding:10px 12px;max-height:calc(100dvh - 12px)}}
+
+/* Payment wizard: equal step spacing, connected track and consistent bottom actions. */
+#dlg.payment-fit:not(.pickup-fit){height:min(700px,calc(100dvh - 24px));max-height:calc(100dvh - 24px);padding:18px 20px 14px;gap:10px}
+#dlg.payment-fit:not(.pickup-fit)>.bar:first-child{min-height:30px;padding-bottom:10px;border-bottom:1px solid #e6ece8}
+#dlg.payment-fit:not(.pickup-fit)>.payment-wizard{flex:1 1 0;min-height:0;display:flex;flex-direction:column;gap:12px;overflow:hidden}
+#dlg.payment-fit .payment-progress{--step-size:30px;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));align-items:start;gap:0;flex:none;padding:6px 0 15px;border-bottom:1px solid #e4eae5}
+#dlg.payment-fit .payment-step{position:relative;display:flex;flex-direction:column;align-items:center;gap:7px;min-width:0;text-align:center;color:#7c8981}
+#dlg.payment-fit .payment-step:not(:last-child)::after{content:"";position:absolute;left:calc(50% + var(--step-size)/2);right:calc(-50% + var(--step-size)/2);top:calc(var(--step-size)/2 - 1px);height:2px;background:#dbe5de;border-radius:2px;z-index:0}
+#dlg.payment-fit .payment-step.done::after{background:#9bcdb0}
+#dlg.payment-fit .payment-step-number{width:var(--step-size);height:var(--step-size);border-radius:50%;display:grid;place-items:center;background:#f0f3f1;color:#849087;font-size:12px;font-weight:650;position:relative;z-index:1;flex:none}
+#dlg.payment-fit .payment-step.done .payment-step-number{background:#e4f1e8;color:#087e49}
+#dlg.payment-fit .payment-step.current .payment-step-number{background:#087e49;color:#fff;box-shadow:0 0 0 3px #e4f1e8}
+#dlg.payment-fit .payment-step small{font-size:11px;line-height:1.25;font-weight:500}
+#dlg.payment-fit .payment-step.current small{color:#087e49;font-weight:650}
+#dlg.payment-fit .payment-step.done small{color:#486453}
+#dlg.payment-fit:not(.pickup-fit) .pay-mode-grid{flex:none;gap:12px}
+#dlg.payment-fit:not(.pickup-fit) .pay-mode{min-height:140px;border-radius:12px;transition:border-color .15s,background .15s}
+#dlg.payment-fit:not(.pickup-fit) .pay-mode:not(.selected):hover{border-color:#9bcdb0;background:#f7faf8}
+#dlg.payment-fit:not(.pickup-fit) .pay-mode.selected{border-color:#087e49;background:#edf7f0}
+#dlg.payment-fit:not(.pickup-fit) .pay-actions{order:3;flex:none;margin-top:auto;margin-bottom:0;padding:12px 0 0;border-top:1px solid #e4eae5;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.9fr);gap:8px;background:#fff;width:100%;align-items:stretch}
+#dlg.payment-fit:not(.pickup-fit) .pay-actions button{width:100%;height:44px;min-height:44px;padding:10px 12px;border-radius:10px;font-size:14px;font-weight:550;line-height:1.2}
+#dlg.payment-fit:not(.pickup-fit) .pay-actions button:not(.primary){color:#26372d;background:#fff;border:1px solid #dce5df}
+#dlg.payment-fit:not(.pickup-fit) .pay-actions button.primary{background:#087e49;color:white;border:1px solid #087e49;font-weight:650}
+#dlg.payment-fit:not(.pickup-fit) .pay-actions button:only-child{grid-column:1/-1}
+#dlg.payment-fit:not(.pickup-fit) .pay-actions button:disabled{opacity:.5;cursor:not-allowed}
+#dlg.payment-fit:not(.pickup-fit) #pay-error{order:2;flex:none;margin:0}
+#dlg.payment-fit:not(.pickup-fit) .pay-value-total{margin-top:auto;flex:none}
+#dlg.payment-fit:not(.pickup-fit) .payment-values .pay-actions{margin-top:0}
+#dlg.payment-fit:not(.pickup-fit) .pay-totals{margin-top:auto}
+#dlg.payment-fit:not(.pickup-fit) .pay-totals~.pay-actions{margin-top:0}
+#dlg.payment-fit:not(.pickup-fit) .pay-method-list,#dlg.payment-fit:not(.pickup-fit) .pay-checklist{min-height:0;flex:0 1 auto}
+#dlg.payment-fit:not(.pickup-fit) .pay-complete{flex:1;display:flex;flex-direction:column;justify-content:center;min-height:0}
+#dlg.payment-fit:not(.pickup-fit) .pay-complete #pay-done{margin-top:auto;width:100%;min-height:44px;border-radius:10px}
+#dlg.payment-fit.pay-unified-dense:not(.pickup-fit) .payment-progress{--step-size:26px;padding:3px 0 7px}
+#dlg.payment-fit.pay-unified-dense:not(.pickup-fit) .pay-actions{padding-top:7px}
+#dlg.payment-fit.pay-unified-overflow:not(.pickup-fit) .pay-method-list,#dlg.payment-fit.pay-unified-overflow:not(.pickup-fit) .pay-checklist{overflow-y:auto;flex:1 1 0}
+@media(max-height:650px){#dlg.payment-fit:not(.pickup-fit){height:calc(100dvh - 12px);max-height:calc(100dvh - 12px);padding:10px 14px;gap:6px}#dlg.payment-fit:not(.pickup-fit)>.payment-wizard{gap:8px}#dlg.payment-fit .payment-progress{--step-size:26px;padding:3px 0 9px}#dlg.payment-fit .payment-step{gap:5px}#dlg.payment-fit:not(.pickup-fit) .pay-mode{min-height:105px}#dlg.payment-fit:not(.pickup-fit) .pay-actions{padding-top:8px}#dlg.payment-fit:not(.pickup-fit) .pay-actions button{height:40px;min-height:40px}}
+@media(max-width:480px){#dlg.payment-fit:not(.pickup-fit){padding:10px 12px}#dlg.payment-fit .payment-step small{font-size:10px}#dlg.payment-fit .payment-progress{--step-size:26px}#dlg.payment-fit:not(.pickup-fit) .pay-mode{padding:12px}#dlg.payment-fit:not(.pickup-fit) .pay-mode.selected{padding:11px}}
+@media(prefers-reduced-motion:reduce){#dlg.payment-fit .pay-mode{transition:none}}
+
 </style></head><body class="tw-booting"><div id="tw-public" hidden></div><aside><div class="brand" title="TW &amp; Co"><span class="brand-mark">TW<b>&amp;</b></span></div><nav id="nav"></nav></aside><main><header><span>TW & Co / <strong id="crumb"></strong></span><button id="signout" hidden>Sair</button></header><div class="wrap"><div id="view"></div></div></main><dialog id="dlg"></dialog><script>
 const $=s=>document.querySelector(s),e=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),brl=c=>(Number(c||0)/100).toLocaleString('pt-BR',{style:'currency',currency:'BRL'}),id=()=>crypto.randomUUID();
 const stages=['Recebido','Em check-up','Aguardando aprovação','Aprovado','Em manutenção','Pronto para retirada','Finalizado'];
@@ -659,6 +699,7 @@ function bindPaymentLayout(d){
  };
  fit();if(typeof ResizeObserver!=='undefined'){paymentFitObserver=new ResizeObserver(fit);paymentFitObserver.observe(d)}
 }
+function paymentProgress(labels,step){return '<div class="payment-progress" aria-label="Etapas do pagamento">'+labels.map((label,i)=>'<div class="payment-step '+(i===step?'current':i<step?'done':'')+'" '+(i===step?'aria-current="step"':'')+'><span class="payment-step-number">'+(i<step?'<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>':i+1)+'</span><small>'+e(label)+'</small></div>').join('')+'</div>'}
 function paymentWizard(id){
  let o=db.orders.find(x=>x.id===id);if(!o||o.stage!==5)return;
  const v=vehicle(o),c=client(v),amount=total(o),steps=['Forma de pagamento','Meios de pagamento','Valores','Confirmação'];let step=o.paymentPlan?3:0,mode='single',parts=[{method:'pix',installments:1,cents:amount}];
@@ -667,7 +708,7 @@ function paymentWizard(id){
  const moneyInput=p=>Number.isSafeInteger(p.cents)?(p.cents/100).toFixed(2):'';
  const inputCents=v=>v.trim()!==''&&Number.isFinite(Number(v))?Math.round(Number(v)*100):null;
  const sumParts=()=>parts.reduce((n,p)=>n+(Number.isSafeInteger(p.cents)?p.cents:0),0);
- const wrap=(inner)=>'<div class="payment-wizard">'+progressSteps(steps,step)+'<div class="pay-order-summary"><div><strong>'+e(c?.name||'Cliente')+'</strong><small>'+e(v?.model||'Veículo')+' · OS #'+e(o.number)+'</small></div><div><small>Total a pagar</small><strong>'+brl(amount)+'</strong></div></div>'+inner+'<p id="pay-error" class="error" role="alert" hidden></p></div>';
+ const wrap=(inner)=>'<div class="payment-wizard">'+paymentProgress(steps,step)+'<div class="pay-order-summary"><div><strong>'+e(c?.name||'Cliente')+'</strong><small>'+e(v?.model||'Veículo')+' · OS #'+e(o.number)+'</small></div><div><small>Total a pagar</small><strong>'+brl(amount)+'</strong></div></div>'+inner+'<p id="pay-error" class="error" role="alert" hidden></p></div>';
  function error(msg){const el=$('#pay-error');if(el){el.textContent=msg;el.hidden=false}}
 
  const controls=(label='Continuar',back=true)=>'<div class="pay-actions">'+(back?'<button type="button" id="pay-back">Voltar</button>':'')+'<button class="primary" id="pay-next">'+label+'</button></div>';
@@ -685,7 +726,7 @@ function paymentWizard(id){
  if(parts.length===1)parts[0].cents=amount;
  for(const p of parts){if(p.method==='installments'){if(!Number.isInteger(p.installments)||p.installments<2||p.installments>24)p.installments=2}else p.installments=1}
  const values=parts.map((p,i)=>{const isLast=parts.length>1&&i===last,split=p.method==='installments',readonly=parts.length===1||isLast;return '<article class="pay-value-card" data-pay-card="'+i+'"><h3><span class="pay-value-icon">'+(p.method==='pix'?icons.pix:p.method==='cash'||p.method==='free'?icons.cash:icons.card)+'</span>Pagamento '+(i+1)+' — '+e(label(p))+'</h3><div class="pay-value-fields '+(split?'has-installments':'')+'"><label>'+(isLast?'Valor restante':'Valor (R$)')+(readonly?'<output class="pay-value-output" data-pay-output="'+i+'">'+brl(p.cents)+'</output>':'<input type="number" min="0.01" max="'+(amount/100).toFixed(2)+'" step="0.01" inputmode="decimal" data-pay-value="'+i+'" value="'+moneyInput(p)+'" placeholder="0,00" aria-label="Valor do pagamento '+(i+1)+'">')+'</label>'+(split?'<label>Parcelamento<select data-pay-installments="'+i+'" aria-label="Parcelamento do pagamento '+(i+1)+'">'+Array.from({length:23},(_,n)=>n+2).map(n=>'<option value="'+n+'" '+(p.installments===n?'selected':'')+'>'+n+'x</option>').join('')+'</select></label>':'')+'</div>'+(split?'<p class="pay-value-preview" data-pay-preview="'+i+'"></p>':'')+'</article>'}).join('');
- const body='<div class="payment-wizard payment-values">'+progressSteps(['Forma','Meios','Valores','Confirmação'],2)+'<div class="pay-values-heading"><h2>Valores do pagamento</h2><strong>'+brl(amount)+'</strong></div><div class="pay-method-list pay-value-list">'+values+'</div>'+'<div class="pay-value-total"><strong>Total informado</strong><strong id="pay-sum"></strong></div><p id="pay-error" class="pay-value-error" role="alert" hidden></p>'+controls('Confirmar divisão',amount!==0)+'</div>';
+ const body='<div class="payment-wizard payment-values">'+paymentProgress(steps,2)+'<div class="pay-values-heading"><h2>Valores do pagamento</h2><strong>'+brl(amount)+'</strong></div><div class="pay-method-list pay-value-list">'+values+'</div>'+'<div class="pay-value-total"><strong>Total informado</strong><strong id="pay-sum"></strong></div><p id="pay-error" class="pay-value-error" role="alert" hidden></p>'+controls('Confirmar divisão',amount!==0)+'</div>';
  modal('Confirmar pagamento',body,d=>{
   
   const update=()=>{const sum=sumParts(),diff=amount-sum,invalid=parts.some(p=>!Number.isSafeInteger(p.cents)||p.cents<(amount===0?0:1)||p.cents>amount||(p.method==='installments'&&(!Number.isInteger(p.installments)||p.installments<2||p.installments>24)));$('#pay-sum').textContent=brl(sum);$('#pay-sum').classList.toggle('pay-invalid',diff!==0||invalid);parts.forEach((p,i)=>{const preview=d.querySelector('[data-pay-preview="'+i+'"]');if(preview)preview.textContent=p.installments+' parcelas de aproximadamente '+brl(Math.round((p.cents||0)/p.installments));const output=d.querySelector('[data-pay-output="'+i+'"]');if(output)output.textContent=brl(p.cents||0)});$('#pay-next').disabled=diff!==0||invalid;const err=$('#pay-error');err.hidden=!(diff<0||parts.some(p=>Number.isSafeInteger(p.cents)&&p.cents<0));err.textContent=diff<0?'O total informado excede o valor do atendimento.':'Informe valores válidos.'};
