@@ -25,13 +25,14 @@ async function initialize(){
 const sha=x=>createHash("sha256").update(x).digest();
 const sig=x=>createHmac("sha256",sessionSecret).update("twco-session-v2:"+x).digest("hex");
 const equal=(a,b)=>timingSafeEqual(sha(a),sha(b));
-const cookie=x=>"twco_session="+x+"; Path=/twco; HttpOnly; Secure; SameSite=Strict; Max-Age="+(x?"28800":"0");
+const SESSION_SECONDS=30*24*60*60,SESSION_MS=SESSION_SECONDS*1000,RENEW_AFTER_MS=24*60*60*1000;
+const cookie=x=>"twco_session="+x+"; Path=/twco; HttpOnly; Secure; SameSite=Strict; Max-Age="+(x?String(SESSION_SECONDS):"0");
 function passwordMatches(password,hash){if(typeof password!=="string"||password.length>256||!/^([a-f0-9]{32}):([a-f0-9]{64})$/.test(hash))return false;const [salt,digest]=hash.split(":");return timingSafeEqual(scryptSync(password,Buffer.from(salt,"hex"),32,{N:16384,r:8,p:1}),Buffer.from(digest,"hex"))}
 function makePassword(password){const salt=randomBytes(16);return salt.toString("hex")+":"+scryptSync(password,salt,32,{N:16384,r:8,p:1}).toString("hex")}
 const masterAccount=()=>({id:"master",name:"Master",username:Bun.env.TWCO_ADMIN_USERNAME,email:Bun.env.TWCO_ADMIN_EMAIL,role:"master",active:true,version:1});
 function publicAccount(a){return {id:a.id,name:a.name,username:a.username,email:a.email,role:a.role,active:a.active,version:Number(a.version)}}
-function token(a){const payload=Buffer.from(JSON.stringify({id:a.id,version:Number(a.version),exp:Date.now()+28800000,nonce:randomBytes(16).toString("hex")})).toString("base64url");return payload+"."+sig("team:"+payload)}
-async function authenticated(req){if(!authConfigured())return null;const t=req.headers.get("cookie")?.match(/(?:^|; *)twco_session=([^;]+)/)?.[1]||"",[payload,signature,extra]=t.split(".");if(!payload||!signature||extra||!equal(sig("team:"+payload),signature))return null;let x;try{x=JSON.parse(Buffer.from(payload,"base64url").toString("utf8"))}catch{return null}if(!x||typeof x.id!=="string"||!Number.isInteger(x.version)||!Number.isFinite(x.exp)||x.exp<=Date.now())return null;if(x.id==="master")return x.version===1?masterAccount():null;await initialize();const [a]=await sql`SELECT id,name,username,email,role,active,version FROM twco_team_users WHERE id=${x.id}`;return a&&a.active&&Number(a.version)===x.version?a:null}
+function token(a){const payload=Buffer.from(JSON.stringify({id:a.id,version:Number(a.version),exp:Date.now()+SESSION_MS,nonce:randomBytes(16).toString("hex")})).toString("base64url");return payload+"."+sig("team:"+payload)}
+async function authenticated(req){if(!authConfigured())return null;const t=req.headers.get("cookie")?.match(/(?:^|; *)twco_session=([^;]+)/)?.[1]||"",[payload,signature,extra]=t.split(".");if(!payload||!signature||extra||!equal(sig("team:"+payload),signature))return null;let x;try{x=JSON.parse(Buffer.from(payload,"base64url").toString("utf8"))}catch{return null}if(!x||typeof x.id!=="string"||!Number.isInteger(x.version)||!Number.isFinite(x.exp)||x.exp<=Date.now())return null;if(x.id==="master")return x.version===1?{...masterAccount(),sessionExp:x.exp}:null;await initialize();const [a]=await sql`SELECT id,name,username,email,role,active,version FROM twco_team_users WHERE id=${x.id}`;return a&&a.active&&Number(a.version)===x.version?{...a,sessionExp:x.exp}:null}
 let failures=0,windowEnd=0;
 const plain=x=>x&&typeof x==="object"&&!Array.isArray(x);
 function validQuoteSettings(x){return plain(x)&&["company","cnpj","phone","email","address","website","payment","validity","terms","start","end"].every(k=>typeof (x[k]??"")==="string"&&(x[k]??"").length<=2000)&&(!x.logo||typeof x.logo==="string"&&x.logo.length<=500000&&/^data:image\/jpeg;base64,[A-Za-z0-9+/]+=*$/.test(x.logo)&&Number.isInteger(x.logoWidth)&&x.logoWidth>0&&x.logoWidth<=1000&&Number.isInteger(x.logoHeight)&&x.logoHeight>0&&x.logoHeight<=1000)}
@@ -160,6 +161,7 @@ export async function twcoApi(req:Request){
  }
  if(path==="logout"&&req.method==="POST")return reply({ok:true},200,{"Set-Cookie":cookie("")});
  const actor=await authenticated(req);if(!actor)return reply({error:"Acesso necessário"},401);
+ const authorizedResponse=await (async()=>{
  if(path==="me"&&req.method==="GET")return reply({user:publicAccount(actor)});
  if(path==="team"){if(actor.role!=="master")return reply({error:"Apenas o Master pode gerenciar a equipe."},403);return await teamRoute(req)}
  if(path==="mechanic-jobs"||path==="mechanic-action"){if(actor.role!=="mechanic")return reply({error:"Acesso exclusivo do mecânico."},403);return await mechanicRoute(req,path,actor)}
@@ -189,5 +191,8 @@ export async function twcoApi(req:Request){
   });
  }
  return reply({error:"Rota inválida"},404);
+ })();
+ if(authorizedResponse.ok&&actor.sessionExp-Date.now()<SESSION_MS-RENEW_AFTER_MS){const headers=new Headers(authorizedResponse.headers);headers.set("Set-Cookie",cookie(token(actor)));return new Response(authorizedResponse.body,{status:authorizedResponse.status,headers})}
+ return authorizedResponse;
  }catch(err){console.error("TWCO API failure",err?.code||err?.name);return reply({error:"Não foi possível concluir a operação no servidor."},503)}
 }
