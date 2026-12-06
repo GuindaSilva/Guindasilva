@@ -45,6 +45,7 @@ function valid(state){
  if(!state.vehicles.every(v=>plain(v)&&typeof v.id==="string"&&state.clients.some(c=>c.id===v.client)&&typeof v.model==="string"&&/^[A-Z]{3}[0-9][A-Z0-9][0-9]{2}$/.test(v.plate)))return false;
  if(!state.orders.every(o=>plain(o)&&typeof o.id==="string"&&state.vehicles.some(v=>v.id===o.vehicle)&&Number.isInteger(o.stage)&&o.stage>=0&&o.stage<=6&&Array.isArray(o.items)&&Array.isArray(o.findings)&&Array.isArray(o.events)&&o.items.every(x=>plain(x)&&typeof x.description==="string"&&Number.isSafeInteger(x.cents)&&x.cents>=0&&x.cents<=1e10)&&o.findings.every(f=>plain(f)&&typeof f.description==="string"&&(!f.photo||typeof f.photo==="string"&&f.photo.length<=1400000&&/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/]+=*$/.test(f.photo)))&&(o.stage!==6||o.paid===o.items.reduce((n,x)=>n+x.cents,0))))return false;
  if(!state.orders.every(o=>o.intake===undefined||validIntake(o.intake)))return false;
+ if(!state.orders.every(validPayment))return false;
  for(const k of ["clients","vehicles","orders"])if(new Set(state[k].map(x=>x.id)).size!==state[k].length)return false;
  if(new Set(state.vehicles.map(x=>x.plate)).size!==state.vehicles.length)return false;
  if(!state.vehicles.every(v=>(v.photo===undefined||v.photo===""||typeof v.photo==="string"&&v.photo.length<=1000000&&/^data:image\/(jpeg|png|webp);base64,[a-z0-9+/=]+$/i.test(v.photo))&&(v.kmUpdatedAt===undefined||typeof v.kmUpdatedAt==="string"&&!isNaN(Date.parse(v.kmUpdatedAt)))))return false;
@@ -215,6 +216,36 @@ async function changeOwnPassword(req,actor){
  return await sql.begin(async tx=>{const [u]=await tx`SELECT * FROM twco_team_users WHERE id=${actor.id} FOR UPDATE`;if(!u?.active||Number(u.version)!==actor.version||!passwordMatches(x.current,u.password_hash))return reply({error:"Senha atual incorreta."},403);const [updated]=await tx`UPDATE twco_team_users SET password_hash=${makePassword(x.password)},version=version+1 WHERE id=${actor.id} RETURNING *`;return reply({ok:true,user:publicAccount(updated)},200,{"Set-Cookie":cookie(token(updated))})})
 }
 
+
+const paymentMethods={"pix":"Pix","cash":"Dinheiro","debit":"Cartão de débito","credit":"Cartão de crédito à vista","installments":"Cartão de crédito parcelado","free":"Sem cobrança"};
+function paymentPlanValid(plan,amount){return Array.isArray(plan)&&plan.length>=1&&plan.length<=10&&plan.every(p=>plain(p)&&Object.hasOwn(paymentMethods,p.method)&&Number.isSafeInteger(p.cents)&&p.cents>=0&&(amount===0?p.method==="free"&&p.cents===0&&plan.length===1:p.method!=="free"&&p.cents>0)&&Number.isInteger(p.installments)&&(p.method==="installments"?p.installments>=2&&p.installments<=24:p.installments===1))&&plan.reduce((n,p)=>n+p.cents,0)===amount}
+function validPayment(o){if(o.paymentPlan===undefined)return true;const p=o.paymentPlan,amount=workflowTotal(o);if(!plain(p)||typeof p.id!=="string"||!paymentPlanValid(p.parts,amount)||![5,6].includes(o.stage)||new Set(p.parts.map(x=>x.id)).size!==p.parts.length)return false;let paid=0,waiting=false;for(const part of p.parts){if(typeof part.id!=="string")return false;if(part.confirmedAt){if(waiting||!Number.isFinite(Date.parse(part.confirmedAt))||typeof part.confirmedBy!=="string")return false;paid+=part.cents}else waiting=true}return (o.paid||0)===paid&&(o.stage===6?!waiting&&paid===amount:waiting)}
+function paymentChange(o,x,actor,now){
+ const amount=workflowTotal(o),p=o.paymentPlan;
+ if(x.action==="confirm"&&p?.id===x.planId&&p.parts.some(y=>y.id===x.partId&&y.confirmedAt))return null;
+ if(o.stage!==5)return "O veículo não está disponível para pagamento.";
+ if(x.action==="plan"){
+  if(!paymentPlanValid(x.parts,amount))return "A soma dos pagamentos deve corresponder ao total do atendimento.";
+  const clean=x.parts.map(y=>({method:y.method,cents:y.cents,installments:y.installments}));
+  if(p){const current=p.parts.map(y=>({method:y.method,cents:y.cents,installments:y.installments}));return isDeepStrictEqual(clean,current)?null:"Já existe uma divisão de pagamento. Retome a confirmação ou altere antes de receber."}
+  if((o.paid||0)!==0)return "Há um pagamento anterior. Confira os registros.";
+  o.paymentPlan={id:randomBytes(16).toString("hex"),createdAt:now,parts:clean.map(y=>({...y,id:randomBytes(12).toString("hex")}))};return null
+ }
+ if(!p||p.id!==x.planId)return "A divisão de pagamento foi alterada. Atualize e tente novamente.";
+ if(x.action==="cancel-plan"){if(p.parts.some(y=>y.confirmedAt))return "Já existem pagamentos confirmados.";delete o.paymentPlan;return null}
+ if(x.action!=="confirm"||x.confirm!==true)return "Confirme o recebimento.";
+ const next=p.parts.find(y=>!y.confirmedAt);if(!next||next.id!==x.partId)return "Confirme os pagamentos na ordem apresentada.";
+ next.confirmedAt=now;next.confirmedBy=actor.id;next.confirmedByName=actor.name;
+ o.paid=p.parts.filter(y=>y.confirmedAt).reduce((n,y)=>n+y.cents,0);
+ o.events.push({text:"Pagamento registrado · "+paymentMethods[next.method]+(next.installments>1?" ("+next.installments+"x)":"")+" · "+workflowMoney(next.cents),at:now,actorId:actor.id});
+ o.method=p.parts.filter(y=>y.confirmedAt).map(y=>paymentMethods[y.method]+(y.installments>1?" ("+y.installments+"x)":"")).join(" + ");
+ if(p.parts.every(y=>y.confirmedAt)){o.stage=6;o.paidAt=now;o.completedAt=now;o.events.push({text:"Atendimento finalizado · pagamento integral confirmado",at:now,actorId:actor.id})}
+ return null
+}
+async function paymentRoute(req,actor){if(req.method!=="POST")return reply({error:"Método inválido"},405);const raw=await req.text();if(raw.length>12000)return reply({error:"Dados inválidos."},400);const x=JSON.parse(raw);if(!plain(x)||typeof x.id!=="string")return reply({error:"Atendimento inválido."},400);
+ return await sql.begin(async tx=>{const [row]=await tx`SELECT revision,state::text AS state FROM twco_app_state WHERE id=1 FOR UPDATE`;const {state}=stateResponse(row),o=state.orders.find(o=>o.id===x.id);if(!o)return reply({error:"Atendimento não encontrado."},404);const error=paymentChange(o,x,actor,new Date().toISOString());if(error)return reply({error},409);if(!valid(state))return reply({error:"Pagamento inválido."},400);const json=JSON.stringify(state);if(json.length>15000000)return reply({error:"Limite de armazenamento excedido."},413);const [saved]=await tx`UPDATE twco_app_state SET state=${json}::jsonb,revision=revision+1,updated_at=now() WHERE id=1 RETURNING revision,state::text AS state`;return reply(stateResponse(saved))})
+}
+
 export async function twcoApi(req:Request){
  const path=new URL(req.url).pathname.slice("/twco/api/".length);
  if(req.method==="POST"&&req.headers.get("origin")!=="https://guindasilva-testes-production.up.railway.app")return reply({error:"Origem inválida"},403);
@@ -248,6 +279,7 @@ export async function twcoApi(req:Request){
  }
  if(path==="model-photo"&&req.method==="GET")return await modelPhoto(new URL(req.url).searchParams.get("model")||"");
  await initialize();
+ if(path==="payment")return await paymentRoute(req,actor);
  if(path==="state"&&req.method==="GET"){const [row]=await sql`SELECT revision,state::text AS state FROM twco_app_state WHERE id=1`;return reply(stateResponse(row))}
  if(path==="state"&&req.method==="POST"){
   if(Number(req.headers.get("content-length")||0)>15000000)return reply({error:"Limite de armazenamento excedido"},413);
@@ -261,7 +293,8 @@ export async function twcoApi(req:Request){
    if(previous.revision!==revision)return reply({error:"Os dados foram alterados em outra sessão. Atualize e tente novamente."},409);
    for(const a of previous.state.appointments||[]){const n=(state.appointments||[]).find(x=>x.id===a.id);if(!n||a.vehicle!==n.vehicle||((a.status==="arrived"||a.status==="cancelled")&&!isDeepStrictEqual(a,n)))return reply({error:"Agendamento finalizado ou cancelado não pode ser alterado."},409)}
 
-   for(const o of previous.state.orders){const n=state.orders.find(x=>x.id===o.id);if(!n||n.stage<o.stage||n.stage>o.stage+1||(o.stage===6&&!isDeepStrictEqual(n,o)))return reply({error:"Alteração de ordem finalizada ou etapa inválida"},409);if(o.stage>=2&&o.approvalToken&&!isDeepStrictEqual(o.items,n.items))return reply({error:"Orçamento emitido não pode ser alterado."},409);if(o.stage===2&&n.stage===3){n.approvedAt=new Date().toISOString();n.approvalSource="Aprovação registrada pelo atendente";delete n.mechanicId;delete n.mechanicName}}
+   for(const o of state.orders){if(!previous.state.orders.some(x=>x.id===o.id)&&(o.stage===6||o.paymentPlan!==undefined||(o.paid||0)!==0))return reply({error:"Registre pagamentos pela confirmação de retirada."},409)}
+   for(const o of previous.state.orders){const n=state.orders.find(x=>x.id===o.id);if(n&&(!isDeepStrictEqual(o.paymentPlan,n.paymentPlan)||(o.paid||0)!==(n.paid||0)||o.paidAt!==n.paidAt||o.method!==n.method||(o.stage===5&&n.stage===6)))return reply({error:"Registre pagamentos pela confirmação de retirada."},409);if(n&&o.paymentPlan&&!isDeepStrictEqual(o.items,n.items))return reply({error:"Orçamento com pagamento iniciado não pode ser alterado."},409);if(!n||n.stage<o.stage||n.stage>o.stage+1||(o.stage===6&&!isDeepStrictEqual(n,o)))return reply({error:"Alteração de ordem finalizada ou etapa inválida"},409);if(o.stage>=2&&o.approvalToken&&!isDeepStrictEqual(o.items,n.items))return reply({error:"Orçamento emitido não pode ser alterado."},409);if(o.stage===2&&n.stage===3){n.approvedAt=new Date().toISOString();n.approvalSource="Aprovação registrada pelo atendente";delete n.mechanicId;delete n.mechanicName}}
    const [row]=await tx`UPDATE twco_app_state SET state=${JSON.stringify(state)}::jsonb,revision=revision+1,updated_at=now() WHERE id=1 RETURNING revision,state::text AS state`;return reply(stateResponse(row));
   });
  }
