@@ -198,10 +198,28 @@ async function customerApproval(req){await initialize();const url=new URL(req.ur
  else if(x.action==="contact"){if(!o.contactRequestedAt){o.contactRequestedAt=now;const v=state.vehicles.find(v=>v.id===o.vehicle),c=state.clients.find(c=>c.id===v?.client);state.messages.push({id:randomBytes(16).toString("hex"),orderId:o.id,clientId:c?.id,client:c?.name,direction:"incoming",createdAt:now,text:"Cliente solicitou conversar sobre o orçamento de "+v?.model+".",status:"Recebido pelo link de aprovação"});o.events.push({text:"Cliente solicitou atendimento",at:now})}}else return reply({error:"Ação inválida."},400);
  if(!valid(state))return reply({error:"Dados inválidos."},400);const json=JSON.stringify(state);if(json.length>15000000)return reply({error:"Limite de armazenamento excedido."},413);await tx`UPDATE twco_app_state SET state=${json}::jsonb,revision=revision+1,updated_at=now() WHERE id=1`;return reply(view(state,o))})
 }
+
+async function androidRelease(req,path){
+ if(req.method!=="GET")return reply({error:"Método inválido"},405);
+ const [table]=await sql`SELECT to_regclass('public.twco_android_release') IS NOT NULL AS exists`;
+ if(!table?.exists)return reply({error:"Aplicativo ainda indisponível."},404);
+ if(path==="android-version"){const [r]=await sql`SELECT version_code,version_name,sha256,size FROM twco_android_release ORDER BY version_code DESC LIMIT 1`;return r?reply({versionCode:r.version_code,versionName:r.version_name,sha256:r.sha256,size:r.size,downloadUrl:"/twco/api/android-apk"}):reply({error:"Aplicativo ainda indisponível."},404)}
+ const [r]=await sql`SELECT apk_b64,sha256,size,version_name FROM twco_android_release ORDER BY version_code DESC LIMIT 1`;if(!r)return reply({error:"Aplicativo ainda indisponível."},404);const bytes=Buffer.from(r.apk_b64,"base64");if(bytes.length!==r.size||createHash("sha256").update(bytes).digest("hex")!==r.sha256)return reply({error:"Arquivo indisponível."},503);
+ return new Response(bytes,{headers:{"Content-Type":"application/vnd.android.package-archive","Content-Disposition":"attachment; filename=\"TWCO-Mecanico.apk\"","Content-Length":String(bytes.length),"Cache-Control":"no-store","X-Content-Type-Options":"nosniff"}})
+}
+async function changeOwnPassword(req,actor){
+ if(req.method!=="POST")return reply({error:"Método inválido"},405);
+ if(actor.role==="master")return reply({error:"A senha Master é gerenciada pela administração."},403);
+ const raw=await req.text();if(raw.length>2048)return reply({error:"Dados inválidos."},400);const x=JSON.parse(raw);
+ if(typeof x.current!=="string"||typeof x.password!=="string"||x.password.length<10||x.password.length>128)return reply({error:"A nova senha deve ter de 10 a 128 caracteres."},400);
+ return await sql.begin(async tx=>{const [u]=await tx`SELECT * FROM twco_team_users WHERE id=${actor.id} FOR UPDATE`;if(!u?.active||Number(u.version)!==actor.version||!passwordMatches(x.current,u.password_hash))return reply({error:"Senha atual incorreta."},403);const [updated]=await tx`UPDATE twco_team_users SET password_hash=${makePassword(x.password)},version=version+1 WHERE id=${actor.id} RETURNING *`;return reply({ok:true,user:publicAccount(updated)},200,{"Set-Cookie":cookie(token(updated))})})
+}
+
 export async function twcoApi(req:Request){
  const path=new URL(req.url).pathname.slice("/twco/api/".length);
  if(req.method==="POST"&&req.headers.get("origin")!=="https://guindasilva-testes-production.up.railway.app")return reply({error:"Origem inválida"},403);
  try{
+ if(path==="android-version"||path==="android-apk")return await androidRelease(req,path);
  if(path==="customer-approval")return await customerApproval(req);
  if(path==="login"&&req.method==="POST"){
   if(!authConfigured())return reply({error:"Acesso ainda não configurado"},503);
@@ -211,11 +229,13 @@ export async function twcoApi(req:Request){
   const x=JSON.parse(raw);await initialize();let a=null;
   if(typeof x?.identifier==="string"&&x.identifier.length<=254&&typeof x.password==="string"&&x.password.length<=256){const login=x.identifier.trim().toLowerCase();if(login===accountEmail||login===accountUsername){if(verifyLogin(login,x.password))a=masterAccount()}else{const [u]=await sql`SELECT * FROM twco_team_users WHERE username=${login} OR email=${login}`;if(u&&u.active&&passwordMatches(x.password,u.password_hash))a=u}}
   if(!a){failures++;return reply({error:"Usuário, e-mail ou senha inválidos"},401)}
+ if(req.headers.get("user-agent")?.includes("TWCOAndroid/")&&a.role!=="mechanic")return reply({error:"Aplicativo exclusivo para mecânicos."},403);
   failures=0;return reply({ok:true,user:publicAccount(a)},200,{"Set-Cookie":cookie(token(a))});
  }
  if(path==="logout"&&req.method==="POST")return reply({ok:true},200,{"Set-Cookie":cookie("")});
  const actor=await authenticated(req);if(!actor)return reply({error:"Acesso necessário"},401);
  const authorizedResponse=await (async()=>{
+ if(path==="account-password")return await changeOwnPassword(req,actor);
  if(path==="me"&&req.method==="GET")return reply({user:publicAccount(actor)});
  if(path==="team"){if(actor.role!=="master")return reply({error:"Apenas o Master pode gerenciar a equipe."},403);return await teamRoute(req)}
  if(path==="mechanic-jobs"||path==="mechanic-action"||path==="mechanic-history"||path==="mechanic-price"){if(actor.role!=="mechanic")return reply({error:"Acesso exclusivo do mecânico."},403);return await mechanicRoute(req,path,actor)}
@@ -247,7 +267,7 @@ export async function twcoApi(req:Request){
  }
  return reply({error:"Rota inválida"},404);
  })();
- if(authorizedResponse.ok&&actor.sessionExp-Date.now()<SESSION_MS-RENEW_AFTER_MS){const headers=new Headers(authorizedResponse.headers);headers.set("Set-Cookie",cookie(token(actor)));return new Response(authorizedResponse.body,{status:authorizedResponse.status,headers})}
+ if(authorizedResponse.ok&&!authorizedResponse.headers.has("Set-Cookie")&&actor.sessionExp-Date.now()<SESSION_MS-RENEW_AFTER_MS){const headers=new Headers(authorizedResponse.headers);headers.set("Set-Cookie",cookie(token(actor)));return new Response(authorizedResponse.body,{status:authorizedResponse.status,headers})}
  return authorizedResponse;
  }catch(err){console.error("TWCO API failure",err?.code||err?.name);return reply({error:"Não foi possível concluir a operação no servidor."},503)}
 }
