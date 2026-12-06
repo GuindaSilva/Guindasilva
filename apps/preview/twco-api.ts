@@ -228,6 +228,7 @@ function paymentChange(o,x,actor,now){
   if(!paymentPlanValid(x.parts,amount))return "A soma dos pagamentos deve corresponder ao total do atendimento.";
   const clean=x.parts.map(y=>({method:y.method,cents:y.cents,installments:y.installments}));
   if(p){const current=p.parts.map(y=>({method:y.method,cents:y.cents,installments:y.installments}));return isDeepStrictEqual(clean,current)?null:"Já existe uma divisão de pagamento. Retome a confirmação ou altere antes de receber."}
+  if(clean.length>5)return "Selecione no máximo cinco formas de pagamento.";
   if((o.paid||0)!==0)return "Há um pagamento anterior. Confira os registros.";
   o.paymentPlan={id:randomBytes(16).toString("hex"),createdAt:now,parts:clean.map(y=>({...y,id:randomBytes(12).toString("hex")}))};return null
  }
