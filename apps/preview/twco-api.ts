@@ -36,11 +36,15 @@ async function authenticated(req){if(!authConfigured())return null;const t=req.h
 let failures=0,windowEnd=0;
 const plain=x=>x&&typeof x==="object"&&!Array.isArray(x);
 function validQuoteSettings(x){return plain(x)&&["company","cnpj","phone","email","address","website","payment","validity","terms","start","end"].every(k=>typeof (x[k]??"")==="string"&&(x[k]??"").length<=2000)&&(!x.logo||typeof x.logo==="string"&&x.logo.length<=500000&&/^data:image\/jpeg;base64,[A-Za-z0-9+/]+=*$/.test(x.logo)&&Number.isInteger(x.logoWidth)&&x.logoWidth>0&&x.logoWidth<=1000&&Number.isInteger(x.logoHeight)&&x.logoHeight>0&&x.logoHeight<=1000)}
+const intakeCategories=["Revisão preventiva","Óleo e filtros","Freios","Suspensão e direção","Motor e câmbio","Elétrica e eletrônica","Ar-condicionado","Outros"];
+const intakeConditions=["Veículo funcionando normalmente","Veículo funcionando com dificuldade","Veículo chegou de guincho"];
+function validIntake(t){return plain(t)&&Array.isArray(t.categories)&&t.categories.length>=1&&t.categories.length<=intakeCategories.length&&new Set(t.categories).size===t.categories.length&&t.categories.every(c=>intakeCategories.includes(c))&&typeof t.report==="string"&&t.report.trim().length>0&&t.report.length<=5000&&Number.isSafeInteger(t.km)&&t.km>=0&&t.km<=9999999&&intakeConditions.includes(t.condition)&&Array.isArray(t.photos)&&t.photos.length<=3&&t.photos.every(p=>typeof p==="string"&&p.length<=1000000&&/^data:image\/jpeg;base64,[A-Za-z0-9+/]+=*$/.test(p))}
 function valid(state){
  if(!plain(state)||!["clients","vehicles","orders","catalog","messages"].every(k=>Array.isArray(state[k])&&state[k].length<=3000))return false;
  if(!state.clients.every(c=>plain(c)&&typeof c.id==="string"&&typeof c.name==="string"&&c.name.trim()&&c.name.length<=200))return false;
  if(!state.vehicles.every(v=>plain(v)&&typeof v.id==="string"&&state.clients.some(c=>c.id===v.client)&&typeof v.model==="string"&&/^[A-Z]{3}[0-9][A-Z0-9][0-9]{2}$/.test(v.plate)))return false;
  if(!state.orders.every(o=>plain(o)&&typeof o.id==="string"&&state.vehicles.some(v=>v.id===o.vehicle)&&Number.isInteger(o.stage)&&o.stage>=0&&o.stage<=6&&Array.isArray(o.items)&&Array.isArray(o.findings)&&Array.isArray(o.events)&&o.items.every(x=>plain(x)&&typeof x.description==="string"&&Number.isSafeInteger(x.cents)&&x.cents>=0&&x.cents<=1e10)&&o.findings.every(f=>plain(f)&&typeof f.description==="string"&&(!f.photo||typeof f.photo==="string"&&f.photo.length<=1400000&&/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/]+=*$/.test(f.photo)))&&(o.stage!==6||o.paid===o.items.reduce((n,x)=>n+x.cents,0))))return false;
+ if(!state.orders.every(o=>o.intake===undefined||validIntake(o.intake)))return false;
  for(const k of ["clients","vehicles","orders"])if(new Set(state[k].map(x=>x.id)).size!==state[k].length)return false;
  if(new Set(state.vehicles.map(x=>x.plate)).size!==state.vehicles.length)return false;
  if(!state.vehicles.every(v=>(v.photo===undefined||v.photo===""||typeof v.photo==="string"&&v.photo.length<=1000000&&/^data:image\/(jpeg|png|webp);base64,[a-z0-9+/=]+$/i.test(v.photo))&&(v.kmUpdatedAt===undefined||typeof v.kmUpdatedAt==="string"&&!isNaN(Date.parse(v.kmUpdatedAt)))))return false;
@@ -125,7 +129,7 @@ async function teamRoute(req){
  }catch(err){if(err?.code==="23505")return reply({error:"Usuário ou e-mail já cadastrado."},409);throw err}
 }
 function mechanicVisible(o,actor){return o.stage<5&&(!o.mechanicId||o.mechanicId===actor.id)}
-function mechanicJobs(state,actor){return state.orders.filter(o=>mechanicVisible(o,actor)).map(o=>{const v=state.vehicles.find(v=>v.id===o.vehicle);return {id:o.id,number:o.number,stage:o.stage,model:v?.model||"Veículo",plate:v?.plate||"",km:v?.km??null,complaint:o.complaint||"",createdAt:o.createdAt||"",assigned:o.mechanicId===actor.id,findings:(o.findings||[]).map(f=>({component:f.component,description:f.description,photo:f.photo||"",author:f.author||"",at:f.at||""}))}})}
+function mechanicJobs(state,actor){return state.orders.filter(o=>mechanicVisible(o,actor)).map(o=>{const v=state.vehicles.find(v=>v.id===o.vehicle);return {id:o.id,number:o.number,stage:o.stage,model:v?.model||"Veículo",plate:v?.plate||"",km:v?.km??null,complaint:o.complaint||"",intake:o.intake||null,createdAt:o.createdAt||"",assigned:o.mechanicId===actor.id,findings:(o.findings||[]).map(f=>({component:f.component,description:f.description,photo:f.photo||"",author:f.author||"",at:f.at||""}))}})}
 function mechanicChange(o,action,actor,x,now){
  if(!mechanicVisible(o,actor)||o.stage!==x.stage)return "Atendimento alterado ou indisponível. Atualize a fila.";
  if(action==="claim"&&[1,3,4].includes(o.stage)&&!o.mechanicId){o.mechanicId=actor.id;o.mechanicName=actor.name}
@@ -182,6 +186,7 @@ export async function twcoApi(req:Request){
   return await sql.begin(async tx=>{
    const [old]=await tx`SELECT revision,state::text AS state FROM twco_app_state WHERE id=1 FOR UPDATE`;
    const previous=stateResponse(old);
+   const activeVehicles=new Set();for(const o of state.orders.filter(o=>o.stage<6)){if(activeVehicles.has(o.vehicle))return reply({error:"Veículo já possui atendimento aberto."},409);activeVehicles.add(o.vehicle)}
    if(actor.role!=="master"&&!isDeepStrictEqual(state.quoteSettings,previous.state.quoteSettings))return reply({error:"Configurações exclusivas do Master."},403);
    if(previous.revision!==revision)return reply({error:"Os dados foram alterados em outra sessão. Atualize e tente novamente."},409);
    for(const a of previous.state.appointments||[]){const n=(state.appointments||[]).find(x=>x.id===a.id);if(!n||a.vehicle!==n.vehicle||((a.status==="arrived"||a.status==="cancelled")&&!isDeepStrictEqual(a,n)))return reply({error:"Agendamento finalizado ou cancelado não pode ser alterado."},409)}
