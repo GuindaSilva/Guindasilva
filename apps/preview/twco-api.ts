@@ -1,21 +1,32 @@
 import { SQL } from "bun";
 import {isDeepStrictEqual} from "node:util";
-import {createHmac,timingSafeEqual,randomBytes,createHash} from "node:crypto";
-const password=Bun.env.TWCO_ACCESS_PASSWORD||"";
+import {createHmac,timingSafeEqual,randomBytes,createHash,scryptSync} from "node:crypto";
+const accountEmail=(Bun.env.TWCO_ADMIN_EMAIL||"").trim().toLowerCase();
+const accountUsername=(Bun.env.TWCO_ADMIN_USERNAME||"").trim().toLowerCase();
+const passwordHash=Bun.env.TWCO_ADMIN_PASSWORD_HASH||"";
+const sessionSecret=Bun.env.TWCO_SESSION_SECRET||"";
+const authConfigured=()=>!!(accountEmail&&accountUsername&&/^[a-f0-9]{32}:[a-f0-9]{64}$/.test(passwordHash)&&/^[a-f0-9]{64}$/.test(sessionSecret));
+function verifyLogin(identifier,password){
+ if(!authConfigured()||typeof identifier!=="string"||typeof password!=="string"||identifier.length>254||password.length>256)return false;
+ const login=identifier.trim().toLowerCase(),[salt,digest]=passwordHash.split(":");
+ const candidate=scryptSync(password,Buffer.from(salt,"hex"),32,{N:16384,r:8,p:1});
+ const matches=timingSafeEqual(candidate,Buffer.from(digest,"hex"));
+ return matches&&(equal(login,accountEmail)||equal(login,accountUsername));
+}
 const sql=new SQL(Bun.env.TWCO_DATABASE_URL||"postgres://invalid:invalid@localhost:5432/invalid",{max:3,connectionTimeout:5});
 const initial={clients:[],vehicles:[],orders:[],catalog:[],messages:[],appointments:[]};
 const reply=(x,status=200,headers={})=>Response.json(x,{status,headers:{"Cache-Control":"no-store",...headers}});
 let init;
 async function initialize(){
- if(!Bun.env.TWCO_DATABASE_URL||password.length<12)throw Error("Configuração indisponível");
+ if(!Bun.env.TWCO_DATABASE_URL||!authConfigured())throw Error("Configuração indisponível");
  if(!init)init=(async()=>{await sql`CREATE TABLE IF NOT EXISTS twco_app_state (id integer PRIMARY KEY CHECK(id=1),revision integer NOT NULL DEFAULT 0,state jsonb NOT NULL,updated_at timestamptz NOT NULL DEFAULT now())`;await sql`INSERT INTO twco_app_state(id,state) VALUES(1,${JSON.stringify(initial)}::jsonb) ON CONFLICT DO NOTHING`})().catch(e=>{init=undefined;throw e});
  await init;
 }
 const sha=x=>createHash("sha256").update(x).digest();
-const sig=x=>createHmac("sha256",password).update("twco-session-v1:"+x).digest("hex");
+const sig=x=>createHmac("sha256",sessionSecret).update("twco-session-v2:"+x).digest("hex");
 const equal=(a,b)=>timingSafeEqual(sha(a),sha(b));
 const cookie=x=>"twco_session="+x+"; Path=/twco; HttpOnly; Secure; SameSite=Strict; Max-Age="+(x?"28800":"0");
-function authenticated(req){const t=req.headers.get("cookie")?.match(/(?:^|; *)twco_session=([^;]+)/)?.[1]||"";const [exp,nonce,signature]=t.split(".");return !!(signature&&nonce&&Number(exp)>Date.now()&&equal(sig(exp+"."+nonce),signature))}
+function authenticated(req){const t=req.headers.get("cookie")?.match(/(?:^|; *)twco_session=([^;]+)/)?.[1]||"";const [exp,nonce,signature]=t.split(".");return !!(authConfigured()&&signature&&nonce&&Number(exp)>Date.now()&&equal(sig(exp+"."+nonce),signature))}
 let failures=0,windowEnd=0;
 const plain=x=>x&&typeof x==="object"&&!Array.isArray(x);
 function validQuoteSettings(x){return plain(x)&&["company","cnpj","phone","email","address","website","payment","validity","terms","start","end"].every(k=>typeof (x[k]??"")==="string"&&(x[k]??"").length<=2000)&&(!x.logo||typeof x.logo==="string"&&x.logo.length<=500000&&/^data:image\/jpeg;base64,[A-Za-z0-9+/]+=*$/.test(x.logo)&&Number.isInteger(x.logoWidth)&&x.logoWidth>0&&x.logoWidth<=1000&&Number.isInteger(x.logoHeight)&&x.logoHeight>0&&x.logoHeight<=1000)}
@@ -96,11 +107,11 @@ export async function twcoApi(req:Request){
  if(req.method==="POST"&&req.headers.get("origin")!=="https://guindasilva-testes-production.up.railway.app")return reply({error:"Origem inválida"},403);
  try{
  if(path==="login"&&req.method==="POST"){
-  if(!password||password.length<12)return reply({error:"Acesso ainda não configurado"},503);
+  if(!authConfigured())return reply({error:"Acesso ainda não configurado"},503);
   if(Date.now()>windowEnd){windowEnd=Date.now()+60000;failures=0}
   if(failures>=10)return reply({error:"Tente novamente em um minuto"},429);
   const raw=await req.text();if(raw.length>2048)return reply({error:"Solicitação inválida"},400);
-  const x=JSON.parse(raw);if(typeof x.password!=="string"||!equal(x.password,password)){failures++;return reply({error:"Senha inválida"},401)}
+  const x=JSON.parse(raw);if(!verifyLogin(x?.identifier,x?.password)){failures++;return reply({error:"Usuário, e-mail ou senha inválidos"},401)}
   await initialize();failures=0;const t=(Date.now()+28800000)+"."+randomBytes(16).toString("hex");return reply({ok:true},200,{"Set-Cookie":cookie(t+"."+sig(t))});
  }
  if(path==="logout"&&req.method==="POST")return reply({ok:true},200,{"Set-Cookie":cookie("")});
