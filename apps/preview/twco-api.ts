@@ -186,7 +186,7 @@ export async function twcoApi(req:Request){
   return await sql.begin(async tx=>{
    const [old]=await tx`SELECT revision,state::text AS state FROM twco_app_state WHERE id=1 FOR UPDATE`;
    const previous=stateResponse(old);
-   const activeVehicles=new Set();for(const o of state.orders.filter(o=>o.stage<6)){if(activeVehicles.has(o.vehicle))return reply({error:"Veículo já possui atendimento aberto."},409);activeVehicles.add(o.vehicle)}
+   for(const o of state.orders.filter(o=>o.stage<6)){const prior=previous.state.orders.find(x=>x.id===o.id);if((!prior||prior.vehicle!==o.vehicle)&&state.orders.some(x=>x.id!==o.id&&x.vehicle===o.vehicle&&x.stage<6))return reply({error:"Veículo já possui atendimento aberto."},409)}
    if(actor.role!=="master"&&!isDeepStrictEqual(state.quoteSettings,previous.state.quoteSettings))return reply({error:"Configurações exclusivas do Master."},403);
    if(previous.revision!==revision)return reply({error:"Os dados foram alterados em outra sessão. Atualize e tente novamente."},409);
    for(const a of previous.state.appointments||[]){const n=(state.appointments||[]).find(x=>x.id===a.id);if(!n||a.vehicle!==n.vehicle||((a.status==="arrived"||a.status==="cancelled")&&!isDeepStrictEqual(a,n)))return reply({error:"Agendamento finalizado ou cancelado não pode ser alterado."},409)}
