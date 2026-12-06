@@ -19,14 +19,19 @@ const reply=(x,status=200,headers={})=>Response.json(x,{status,headers:{"Cache-C
 let init;
 async function initialize(){
  if(!Bun.env.TWCO_DATABASE_URL||!authConfigured())throw Error("Configuração indisponível");
- if(!init)init=(async()=>{await sql`CREATE TABLE IF NOT EXISTS twco_app_state (id integer PRIMARY KEY CHECK(id=1),revision integer NOT NULL DEFAULT 0,state jsonb NOT NULL,updated_at timestamptz NOT NULL DEFAULT now())`;await sql`INSERT INTO twco_app_state(id,state) VALUES(1,${JSON.stringify(initial)}::jsonb) ON CONFLICT DO NOTHING`})().catch(e=>{init=undefined;throw e});
+ if(!init)init=(async()=>{await sql`CREATE TABLE IF NOT EXISTS twco_app_state (id integer PRIMARY KEY CHECK(id=1),revision integer NOT NULL DEFAULT 0,state jsonb NOT NULL,updated_at timestamptz NOT NULL DEFAULT now())`;await sql`INSERT INTO twco_app_state(id,state) VALUES(1,${JSON.stringify(initial)}::jsonb) ON CONFLICT DO NOTHING`;await sql`CREATE TABLE IF NOT EXISTS twco_team_users (id text PRIMARY KEY,name text NOT NULL,username text UNIQUE NOT NULL,email text UNIQUE NOT NULL,password_hash text NOT NULL,role text NOT NULL CHECK(role IN ('attendant','mechanic')),active boolean NOT NULL DEFAULT true,version integer NOT NULL DEFAULT 1,created_at timestamptz NOT NULL DEFAULT now())`})().catch(e=>{init=undefined;throw e});
  await init;
 }
 const sha=x=>createHash("sha256").update(x).digest();
 const sig=x=>createHmac("sha256",sessionSecret).update("twco-session-v2:"+x).digest("hex");
 const equal=(a,b)=>timingSafeEqual(sha(a),sha(b));
 const cookie=x=>"twco_session="+x+"; Path=/twco; HttpOnly; Secure; SameSite=Strict; Max-Age="+(x?"28800":"0");
-function authenticated(req){const t=req.headers.get("cookie")?.match(/(?:^|; *)twco_session=([^;]+)/)?.[1]||"";const [exp,nonce,signature]=t.split(".");return !!(authConfigured()&&signature&&nonce&&Number(exp)>Date.now()&&equal(sig(exp+"."+nonce),signature))}
+function passwordMatches(password,hash){if(typeof password!=="string"||password.length>256||!/^([a-f0-9]{32}):([a-f0-9]{64})$/.test(hash))return false;const [salt,digest]=hash.split(":");return timingSafeEqual(scryptSync(password,Buffer.from(salt,"hex"),32,{N:16384,r:8,p:1}),Buffer.from(digest,"hex"))}
+function makePassword(password){const salt=randomBytes(16);return salt.toString("hex")+":"+scryptSync(password,salt,32,{N:16384,r:8,p:1}).toString("hex")}
+const masterAccount=()=>({id:"master",name:"Master",username:Bun.env.TWCO_ADMIN_USERNAME,email:Bun.env.TWCO_ADMIN_EMAIL,role:"master",active:true,version:1});
+function publicAccount(a){return {id:a.id,name:a.name,username:a.username,email:a.email,role:a.role,active:a.active,version:Number(a.version)}}
+function token(a){const payload=Buffer.from(JSON.stringify({id:a.id,version:Number(a.version),exp:Date.now()+28800000,nonce:randomBytes(16).toString("hex")})).toString("base64url");return payload+"."+sig("team:"+payload)}
+async function authenticated(req){if(!authConfigured())return null;const t=req.headers.get("cookie")?.match(/(?:^|; *)twco_session=([^;]+)/)?.[1]||"",[payload,signature,extra]=t.split(".");if(!payload||!signature||extra||!equal(sig("team:"+payload),signature))return null;let x;try{x=JSON.parse(Buffer.from(payload,"base64url").toString("utf8"))}catch{return null}if(!x||typeof x.id!=="string"||!Number.isInteger(x.version)||!Number.isFinite(x.exp)||x.exp<=Date.now())return null;if(x.id==="master")return x.version===1?masterAccount():null;await initialize();const [a]=await sql`SELECT id,name,username,email,role,active,version FROM twco_team_users WHERE id=${x.id}`;return a&&a.active&&Number(a.version)===x.version?a:null}
 let failures=0,windowEnd=0;
 const plain=x=>x&&typeof x==="object"&&!Array.isArray(x);
 function validQuoteSettings(x){return plain(x)&&["company","cnpj","phone","email","address","website","payment","validity","terms","start","end"].every(k=>typeof (x[k]??"")==="string"&&(x[k]??"").length<=2000)&&(!x.logo||typeof x.logo==="string"&&x.logo.length<=500000&&/^data:image\/jpeg;base64,[A-Za-z0-9+/]+=*$/.test(x.logo)&&Number.isInteger(x.logoWidth)&&x.logoWidth>0&&x.logoWidth<=1000&&Number.isInteger(x.logoHeight)&&x.logoHeight>0&&x.logoHeight<=1000)}
@@ -102,6 +107,43 @@ async function fipeCatalog(path){
  const list=data.map(x=>({code:String(x.code),name:x.name}));
  fipeCatalogCache.set(path,{until:Date.now()+86400000,data:list});return list;
 }
+
+async function teamRoute(req){
+ await initialize();
+ if(req.method==="GET"){const rows=await sql`SELECT id,name,username,email,role,active,version FROM twco_team_users ORDER BY name`;return reply({users:[masterAccount(),...rows].map(publicAccount)})}
+ if(req.method!=="POST")return reply({error:"Método inválido"},405);
+ const raw=await req.text();if(raw.length>8192)return reply({error:"Dados inválidos"},400);
+ const x=JSON.parse(raw),name=String(x.name||"").trim(),username=String(x.username||"").trim().toLowerCase(),email=String(x.email||"").trim().toLowerCase(),role=x.role;
+ if(!name||name.length>200||!/^[a-z0-9._-]{3,60}$/.test(username)||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||email.length>254||!["attendant","mechanic"].includes(role)||typeof x.active!=="boolean"||username===accountUsername||email===accountEmail)return reply({error:"Confira nome, usuário, e-mail e perfil."},400);
+ const password=x.password||"";if(typeof password!=="string"||password.length>128||(!x.id||password)&&password.length<10)return reply({error:"A senha deve ter entre 10 e 128 caracteres."},400);
+ try{
+ if(x.id){if(typeof x.id!=="string"||x.id==="master")return reply({error:"Conta Master protegida."},403);
+ const hash=password?makePassword(password):null;const [u]=await sql`UPDATE twco_team_users SET name=${name},username=${username},email=${email},role=${role},active=${x.active},password_hash=COALESCE(${hash}::text,password_hash),version=version+1 WHERE id=${x.id} RETURNING id,name,username,email,role,active,version`;if(!u)return reply({error:"Usuário não encontrado."},404);return reply({user:publicAccount(u)})
+ }
+ const id=randomBytes(16).toString("hex"),hash=makePassword(password);const [u]=await sql`INSERT INTO twco_team_users(id,name,username,email,password_hash,role,active) VALUES(${id},${name},${username},${email},${hash},${role},${x.active}) RETURNING id,name,username,email,role,active,version`;return reply({user:publicAccount(u)},201)
+ }catch(err){if(err?.code==="23505")return reply({error:"Usuário ou e-mail já cadastrado."},409);throw err}
+}
+function mechanicVisible(o,actor){return o.stage<5&&(!o.mechanicId||o.mechanicId===actor.id)}
+function mechanicJobs(state,actor){return state.orders.filter(o=>mechanicVisible(o,actor)).map(o=>{const v=state.vehicles.find(v=>v.id===o.vehicle);return {id:o.id,number:o.number,stage:o.stage,model:v?.model||"Veículo",plate:v?.plate||"",km:v?.km??null,complaint:o.complaint||"",createdAt:o.createdAt||"",assigned:o.mechanicId===actor.id,findings:(o.findings||[]).map(f=>({component:f.component,description:f.description,photo:f.photo||"",author:f.author||"",at:f.at||""}))}})}
+function mechanicChange(o,action,actor,x,now){
+ if(!mechanicVisible(o,actor)||o.stage!==x.stage)return "Atendimento alterado ou indisponível. Atualize a fila.";
+ if(action==="claim"&&[1,3,4].includes(o.stage)&&!o.mechanicId){o.mechanicId=actor.id;o.mechanicName=actor.name}
+ else if(action==="start"&&o.stage===0){o.mechanicId=actor.id;o.mechanicName=actor.name;o.stage=1}
+ else if(action==="repair"&&o.stage===3){o.mechanicId=actor.id;o.mechanicName=actor.name;o.stage=4}
+ else if(action==="finish"&&o.stage===4&&o.mechanicId===actor.id){o.stage=5;o.repairCompletedAt=now}
+ else if(action==="finding"&&[1,4].includes(o.stage)&&o.mechanicId===actor.id){const component=String(x.component||"").trim(),description=String(x.description||"").trim(),photo=x.photo||"";if(!component||component.length>200||!description||description.length>5000||typeof photo!=="string"||photo.length>1000000||photo&&!/^data:image\/jpeg;base64,[A-Za-z0-9+/]+=*$/.test(photo))return "Confira o diagnóstico e a foto.";if(o.findings.length>=100)return "Limite de registros atingido.";o.findings.push({component,description,photo,author:actor.name,authorId:actor.id,at:now})}
+ else return "Ação indisponível nesta etapa.";
+ const label={claim:"Mecânico assumiu atendimento",start:"Em check-up",repair:"Em manutenção",finish:"Pronto para retirada",finding:"Diagnóstico / serviço registrado"}[action];o.events.push({text:label+" · "+actor.name,at:now,actorId:actor.id});return null
+}
+async function mechanicRoute(req,path,actor){await initialize();
+ if(path==="mechanic-jobs"&&req.method==="GET"){const [row]=await sql`SELECT revision,state::text AS state FROM twco_app_state WHERE id=1`;return reply({jobs:mechanicJobs(stateResponse(row).state,actor)})}
+ if(path!=="mechanic-action"||req.method!=="POST")return reply({error:"Método inválido"},405);
+ const raw=await req.text();if(raw.length>1100000)return reply({error:"Foto muito grande."},413);const x=JSON.parse(raw);
+ return await sql.begin(async tx=>{const [row]=await tx`SELECT revision,state::text AS state FROM twco_app_state WHERE id=1 FOR UPDATE`;const {state}=stateResponse(row),o=state.orders.find(o=>o.id===x.id);if(!o)return reply({error:"Atendimento não encontrado."},404);const error=mechanicChange(o,x.action,actor,x,new Date().toISOString());if(error)return reply({error},409);
+ if(x.action==="finish"){const v=state.vehicles.find(v=>v.id===o.vehicle),c=state.clients.find(c=>c.id===v?.client);state.messages.push({clientId:c?.id,client:c?.name,vehicle:v?.model,text:"Seu "+v?.model+" está pronto para retirada na TW & Co.",status:"Pendente — WhatsApp não conectado"})}
+ if(!valid(state))return reply({error:"Dados inválidos."},400);const json=JSON.stringify(state);if(json.length>15000000)return reply({error:"Limite de armazenamento excedido."},413);await tx`UPDATE twco_app_state SET state=${json}::jsonb,revision=revision+1,updated_at=now() WHERE id=1`;return reply({ok:true,jobs:mechanicJobs(state,actor)})})
+}
+
 export async function twcoApi(req:Request){
  const path=new URL(req.url).pathname.slice("/twco/api/".length);
  if(req.method==="POST"&&req.headers.get("origin")!=="https://guindasilva-testes-production.up.railway.app")return reply({error:"Origem inválida"},403);
@@ -111,11 +153,17 @@ export async function twcoApi(req:Request){
   if(Date.now()>windowEnd){windowEnd=Date.now()+60000;failures=0}
   if(failures>=10)return reply({error:"Tente novamente em um minuto"},429);
   const raw=await req.text();if(raw.length>2048)return reply({error:"Solicitação inválida"},400);
-  const x=JSON.parse(raw);if(!verifyLogin(x?.identifier,x?.password)){failures++;return reply({error:"Usuário, e-mail ou senha inválidos"},401)}
-  await initialize();failures=0;const t=(Date.now()+28800000)+"."+randomBytes(16).toString("hex");return reply({ok:true},200,{"Set-Cookie":cookie(t+"."+sig(t))});
+  const x=JSON.parse(raw);await initialize();let a=null;
+  if(typeof x?.identifier==="string"&&x.identifier.length<=254&&typeof x.password==="string"&&x.password.length<=256){const login=x.identifier.trim().toLowerCase();if(login===accountEmail||login===accountUsername){if(verifyLogin(login,x.password))a=masterAccount()}else{const [u]=await sql`SELECT * FROM twco_team_users WHERE username=${login} OR email=${login}`;if(u&&u.active&&passwordMatches(x.password,u.password_hash))a=u}}
+  if(!a){failures++;return reply({error:"Usuário, e-mail ou senha inválidos"},401)}
+  failures=0;return reply({ok:true,user:publicAccount(a)},200,{"Set-Cookie":cookie(token(a))});
  }
  if(path==="logout"&&req.method==="POST")return reply({ok:true},200,{"Set-Cookie":cookie("")});
- if(!authenticated(req))return reply({error:"Acesso necessário"},401);
+ const actor=await authenticated(req);if(!actor)return reply({error:"Acesso necessário"},401);
+ if(path==="me"&&req.method==="GET")return reply({user:publicAccount(actor)});
+ if(path==="team"){if(actor.role!=="master")return reply({error:"Apenas o Master pode gerenciar a equipe."},403);return await teamRoute(req)}
+ if(path==="mechanic-jobs"||path==="mechanic-action"){if(actor.role!=="mechanic")return reply({error:"Acesso exclusivo do mecânico."},403);return await mechanicRoute(req,path,actor)}
+ if(actor.role==="mechanic")return reply({error:"Acesso restrito à área técnica."},403);
  if(req.method==="GET"&&(path==="car-brands"||path==="car-models")){
   const brand=new URL(req.url).searchParams.get("brand")||"";
   if(path==="car-models"&&!/^\d{1,5}$/.test(brand))return reply({error:"Marca inválida"},400);
@@ -132,6 +180,7 @@ export async function twcoApi(req:Request){
   return await sql.begin(async tx=>{
    const [old]=await tx`SELECT revision,state::text AS state FROM twco_app_state WHERE id=1 FOR UPDATE`;
    const previous=stateResponse(old);
+   if(actor.role!=="master"&&!isDeepStrictEqual(state.quoteSettings,previous.state.quoteSettings))return reply({error:"Configurações exclusivas do Master."},403);
    if(previous.revision!==revision)return reply({error:"Os dados foram alterados em outra sessão. Atualize e tente novamente."},409);
    for(const a of previous.state.appointments||[]){const n=(state.appointments||[]).find(x=>x.id===a.id);if(!n||a.vehicle!==n.vehicle||((a.status==="arrived"||a.status==="cancelled")&&!isDeepStrictEqual(a,n)))return reply({error:"Agendamento finalizado ou cancelado não pode ser alterado."},409)}
 
