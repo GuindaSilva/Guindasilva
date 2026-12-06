@@ -157,7 +157,16 @@ function mechanicChange(state,o,action,actor,x,now){
  else return "Ação indisponível nesta etapa.";
  const label={claim:"Mecânico assumiu atendimento",start:"Avaliação iniciada",repair:"Correção iniciada",finish:"Pronto para retirada",finding:"Avaria registrada",recommend:"Item recomendado", "remove-recommendation":"Item removido","finish-evaluation":"Avaliação concluída · orçamento gerado",correction:"Correção registrada"}[action];o.events.push({text:label+" · "+actor.name,at:now,actorId:actor.id});return null
 }
+function mechanicVehicleHistory(state,actor,jobId){
+ const job=state.orders.find(o=>o.id===jobId&&(mechanicVisible(o,actor)||(o.stage>=5&&o.repairMechanicId===actor.id)||(o.stage===2&&o.evaluationMechanicId===actor.id)));
+ if(!job)return null;
+ const v=state.vehicles.find(v=>v.id===job.vehicle);
+ const stamp=o=>{const a=o.completedAt||o.repairCompletedAt||o.createdAt||o.events?.[0]?.at||"";const m=String(a).match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:[,\s]+(\d{1,2}):(\d{2}))?/);return m?new Date(+m[3],+m[2]-1,+m[1],+(m[4]||0),+(m[5]||0)).getTime():Date.parse(a)||0};
+ const history=state.orders.filter(o=>o.vehicle===job.vehicle&&o.id!==job.id&&o.stage>=5).sort((a,b)=>stamp(b)-stamp(a)||b.number-a.number).slice(0,10).map(o=>({number:o.number,date:o.completedAt||o.repairCompletedAt||o.createdAt||"",stage:o.stage,complaint:o.complaint||"",km:o.intake?.km??null,items:(o.items||[]).map(x=>({description:x.description,quantity:x.quantity||1})),findings:(o.findings||[]).map((f,i)=>({component:f.component,description:f.description,photo:f.photo||"",correction:(o.corrections||[]).filter(c=>c.findingIndex===i).map(c=>({description:c.description,photo:c.photo||""}))[0]||null}))}));
+ return {model:v?.model||"Veículo",plate:v?.plate||"",history}
+}
 async function mechanicRoute(req,path,actor){await initialize();
+ if(path==="mechanic-history"&&req.method==="GET"){const id=new URL(req.url).searchParams.get("job")||"";if(!id||id.length>200)return reply({error:"Atendimento inválido."},400);const [row]=await sql`SELECT revision,state::text AS state FROM twco_app_state WHERE id=1`;const result=mechanicVehicleHistory(stateResponse(row).state,actor,id);return result?reply(result):reply({error:"Atendimento indisponível."},404)}
  if(path==="mechanic-jobs"&&req.method==="GET"){const [row]=await sql`SELECT revision,state::text AS state FROM twco_app_state WHERE id=1`;return reply(mechanicResponse(stateResponse(row).state,actor))}
  if(path!=="mechanic-action"||req.method!=="POST")return reply({error:"Método inválido"},405);
  const raw=await req.text();if(raw.length>1100000)return reply({error:"Foto muito grande."},413);const x=JSON.parse(raw);
@@ -193,7 +202,7 @@ export async function twcoApi(req:Request){
  const authorizedResponse=await (async()=>{
  if(path==="me"&&req.method==="GET")return reply({user:publicAccount(actor)});
  if(path==="team"){if(actor.role!=="master")return reply({error:"Apenas o Master pode gerenciar a equipe."},403);return await teamRoute(req)}
- if(path==="mechanic-jobs"||path==="mechanic-action"){if(actor.role!=="mechanic")return reply({error:"Acesso exclusivo do mecânico."},403);return await mechanicRoute(req,path,actor)}
+ if(path==="mechanic-jobs"||path==="mechanic-action"||path==="mechanic-history"){if(actor.role!=="mechanic")return reply({error:"Acesso exclusivo do mecânico."},403);return await mechanicRoute(req,path,actor)}
  if(actor.role==="mechanic")return reply({error:"Acesso restrito à área técnica."},403);
  if(req.method==="GET"&&(path==="car-brands"||path==="car-models")){
   const brand=new URL(req.url).searchParams.get("brand")||"";
