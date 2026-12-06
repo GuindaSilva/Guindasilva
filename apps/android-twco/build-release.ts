@@ -2,7 +2,7 @@ import {SQL} from "bun";
 import {mkdir,chmod,readdir,writeFile,readFile,rm} from "node:fs/promises";
 import {randomBytes,createHash} from "node:crypto";
 import {join} from "node:path";
-const VERSION=1,VERSION_NAME="1.0.0",source="https://raw.githubusercontent.com/GuindaSilva/Guindasilva/3b312ef50ad8f8d6d72ea634281c86913caa18c6/apps/android-twco/";
+const VERSION=1,VERSION_NAME="1.0.0",source="https://raw.githubusercontent.com/GuindaSilva/Guindasilva/8fb3f4b18d91051bdd761ac745b25f8d967a2e9e/apps/android-twco/";
 const sql=new SQL(Bun.env.TWCO_DATABASE_URL,{max:1,connectionTimeout:10});
 const dir="/tmp/twco-android-build-"+randomBytes(6).toString("hex");
 const hash=b=>createHash("sha256").update(b).digest("hex");
