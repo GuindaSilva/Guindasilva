@@ -1,4 +1,4 @@
-import {normalizeWorkflow as normalizeTWWorkflow,advanceWorkflow as advanceTWWorkflow,mainWorkflow as defaultTWWorkflow} from "./twco-workflow-engine.mjs";
+import {normalizeWorkflow as normalizeTWWorkflow,advanceWorkflow as advanceTWWorkflow,mainWorkflow as defaultTWWorkflow,summarizeWorkflow as summarizeTWWorkflow} from "./twco-workflow-engine.mjs";
 import { SQL } from "bun";
 import {isDeepStrictEqual} from "node:util";
 import {createHmac,timingSafeEqual,randomBytes,createHash,scryptSync} from "node:crypto";
@@ -258,20 +258,93 @@ function unitMetrics(state,from,to){const within=d=>!!d&&d>=from&&d<=to;const or
 async function masterSummary(req,actor){await initialize();const p=new URL(req.url).searchParams,from=p.get("from")||"",to=p.get("to")||"";if(!/^\d{4}-\d{2}-\d{2}$/.test(from)||!/^\d{4}-\d{2}-\d{2}$/.test(to)||from>to)return reply({error:"Período inválido."},400);const rows=await sql`SELECT id,revision,state::text AS state FROM twco_app_state WHERE id=${stateId(actor)}`;if(rows.length!==1)throw Error("Missing unit");return reply({units:rows.map(row=>({unit:Number(row.id)===1?"twco":"twi",...unitMetrics(stateResponse(row).state,from,to)}))})}
 
 
+
+let triageInit;
+async function initializeTriage(){
+ await initialize();
+ if(!triageInit)triageInit=(async()=>{
+ await sql`CREATE TABLE IF NOT EXISTS twco_workflows (unit_id integer NOT NULL CHECK(unit_id IN (1,2)), id uuid NOT NULL, name text NOT NULL, definition jsonb NOT NULL, active boolean NOT NULL DEFAULT false, revision integer NOT NULL DEFAULT 1, created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(unit_id,id))`;
+ await sql`CREATE TABLE IF NOT EXISTS twco_workflow_catalog (unit_id integer PRIMARY KEY CHECK(unit_id IN (1,2)))`;
+ await sql`CREATE TABLE IF NOT EXISTS twco_triage_upgrade (unit_id integer PRIMARY KEY CHECK(unit_id IN (1,2)))`;
+ await sql`CREATE TABLE IF NOT EXISTS twco_triage_sessions (unit_id integer NOT NULL CHECK(unit_id IN (1,2)), client_id text NOT NULL, workflow_id uuid NOT NULL, workflow_revision integer NOT NULL, state jsonb NOT NULL, summary jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(unit_id,client_id))`;
+ await sql`CREATE TABLE IF NOT EXISTS twco_triage_events (unit_id integer NOT NULL CHECK(unit_id IN (1,2)), event_id text NOT NULL, client_id text NOT NULL, result jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(unit_id,event_id))`;
+ })().catch(e=>{triageInit=undefined;throw e});
+ await triageInit;
+}
+const triageJson=v=>typeof v==="string"?JSON.parse(v):v;
+const triagePhone=v=>{let p=String(v||"").replace(/\D/g,"");if(p.length===10||p.length===11)p="55"+p;return /^55[1-9]\d{9,10}$/.test(p)?p:""};
+function triageBridgeReady(unit){
+ const prefix=unit==="twi"?"TWI":"TWCO";
+ return Bun.env[prefix+"_TRIAGE_BRIDGE_READY"]==="true"&&String(Bun.env[prefix+"_TRIAGE_WEBHOOK_SECRET"]||"").length>=32;
+}
+async function readTriage(req,actor){
+ if(!["master","attendant"].includes(actor.role))return reply({error:"Acesso restrito."},403);
+ if(req.method!=="GET")return reply({error:"Método inválido."},405);
+ const client=new URL(req.url).searchParams.get("client")||"";
+ if(!client||client.length>200)return reply({error:"Cliente inválido."},400);
+ await initializeTriage();
+ const unit=stateId(actor);
+ const [current]=await sql`SELECT state::text AS state FROM twco_app_state WHERE id=${unit}`;
+ if(!current||!decodeState(current.state).clients.some(c=>c.id===client))return reply({error:"Cliente não encontrado."},404);
+ const [row]=await sql`SELECT summary,updated_at FROM twco_triage_sessions WHERE unit_id=${unit} AND client_id=${client}`;
+ return reply({summary:row?triageJson(row.summary):null,updatedAt:row?.updated_at||null});
+}
+// Contract for the future unit-specific WhatsApp bridge. The bridge sends only
+// authentic inbound customer messages and is responsible for sending the returned reply.
+async function triageInbound(req,unit){
+ if(!Object.hasOwn(units,unit)||req.method!=="POST")return reply({error:"Rota inválida."},404);
+ const prefix=unit==="twi"?"TWI":"TWCO";
+ const secret=String(Bun.env[prefix+"_TRIAGE_WEBHOOK_SECRET"]||"");
+ if(!triageBridgeReady(unit))return reply({error:"Integração não habilitada."},503);
+ if(!equal(req.headers.get("authorization")||"","Bearer "+secret))return reply({error:"Acesso necessário."},401);
+ if(Number(req.headers.get("content-length")||0)>20000)return reply({error:"Evento muito grande."},413);
+ const raw=await req.text();if(raw.length>20000)return reply({error:"Evento muito grande."},413);
+ let body;try{body=JSON.parse(raw)}catch{return reply({error:"Evento inválido."},400)}
+ if(!plain(body)||body.direction!=="incoming"||typeof body.eventId!=="string"||!body.eventId.trim()||body.eventId.length>250||typeof body.input!=="string"||!body.input.trim()||body.input.length>1000)return reply({error:"Evento inválido."},400);
+ const phone=triagePhone(body.phone);if(!phone)return reply({error:"Telefone inválido."},400);
+ await initializeTriage();const id=units[unit],now=new Date().toISOString();
+ return await sql.begin(async tx=>{
+  const [locked]=await tx`SELECT revision,state::text AS state FROM twco_app_state WHERE id=${id} FOR UPDATE`;
+  const [duplicate]=await tx`SELECT result FROM twco_triage_events WHERE unit_id=${id} AND event_id=${body.eventId}`;
+  if(duplicate)return reply({...triageJson(duplicate.result),duplicate:true,reply:null});
+  const [active]=await tx`SELECT * FROM twco_workflows WHERE unit_id=${id} AND active=true ORDER BY created_at LIMIT 1`;
+  if(!active)return reply({error:"Nenhuma automação ativa nesta unidade."},409);
+  const state=decodeState(locked.state);
+  let client=state.clients.find(c=>triagePhone(c.phone)===phone);
+  if(!client){if(state.clients.length>=3000)return reply({error:"Limite de contatos atingido."},409);client={id:crypto.randomUUID(),name:(typeof body.name==="string"?body.name.trim().slice(0,200):"")||phone,phone,cpf:"",createdAt:now};state.clients.push(client)}
+  const [prev]=await tx`SELECT * FROM twco_triage_sessions WHERE unit_id=${id} AND client_id=${client.id} FOR UPDATE`;
+  const old=prev?triageJson(prev.state):null;
+  const def=triageJson(active.definition);
+  let result;
+  // Handoff is sticky: ordinary customer replies never restart a completed automation.
+  if(old?.step==="human")result={state:old,handoff:true};
+  else result=await advanceTWWorkflow(def,prev?.workflow_id===active.id&&Number(prev.workflow_revision)===Number(active.revision)?old:null,body.input,async()=>({confirmed:false,count:0,equipment_ids:[]}));
+  const summary=old?.step==="human"?triageJson(prev.summary):summarizeTWWorkflow(def,result.state);
+  if(state.messages.length>=3000)return reply({error:"Limite de mensagens atingido."},409);
+  const newAnswer=Array.isArray(result.state?.answers)?result.state.answers.find(x=>x.node===old?.node)?.answer:null;const oldAnswer=Array.isArray(old?.answers)?old.answers.find(x=>x.node===old?.node)?.answer:null;const selectedAnswer=old?.step!=="human"&&newAnswer&&newAnswer!==oldAnswer?newAnswer:null;
+  state.messages.push({id:crypto.randomUUID(),clientId:client.id,client:client.name,direction:"incoming",createdAt:now,text:selectedAnswer||body.input,status:"Recebida",source:"triage",triagePending:!result.handoff});
+  await tx`UPDATE twco_app_state SET state=${JSON.stringify(state)}::jsonb,revision=revision+1,updated_at=now() WHERE id=${id}`;
+  await tx`INSERT INTO twco_triage_sessions(unit_id,client_id,workflow_id,workflow_revision,state,summary) VALUES(${id},${client.id},${active.id},${active.revision},${JSON.stringify(result.state)}::jsonb,${JSON.stringify(summary)}::jsonb) ON CONFLICT(unit_id,client_id) DO UPDATE SET workflow_id=EXCLUDED.workflow_id,workflow_revision=EXCLUDED.workflow_revision,state=EXCLUDED.state,summary=EXCLUDED.summary,updated_at=now()`;
+  const response={clientId:client.id,handoff:!!result.handoff,reply:result.reply||null};
+  await tx`INSERT INTO twco_triage_events(unit_id,event_id,client_id,result) VALUES(${id},${body.eventId},${client.id},${JSON.stringify(response)}::jsonb)`;
+  return reply(response);
+ });
+}
+
 async function twcoWorkflowRoute(req,path,actor){
  if(actor.role!=="master")return reply({error:"Acesso exclusivo do Master."},403);
  const unit=stateId(actor);
- await initialize();
- await sql`CREATE TABLE IF NOT EXISTS twco_workflows (unit_id integer NOT NULL CHECK(unit_id IN (1,2)), id uuid NOT NULL, name text NOT NULL, definition jsonb NOT NULL, active boolean NOT NULL DEFAULT false, revision integer NOT NULL DEFAULT 1, created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(unit_id,id))`;
+ await initializeTriage();
  const pack=w=>({id:w.id,name:w.name,definition:typeof w.definition==="string"?JSON.parse(w.definition):w.definition,active:w.active,revision:Number(w.revision)});
  if(path==="workflows"&&req.method==="GET"){
-  await sql`CREATE TABLE IF NOT EXISTS twco_workflow_catalog (unit_id integer PRIMARY KEY CHECK(unit_id IN (1,2)))`;
   await sql.begin(async tx=>{
    const marker=await tx`INSERT INTO twco_workflow_catalog(unit_id) VALUES(${unit}) ON CONFLICT DO NOTHING RETURNING unit_id`;
    if(marker.length){const w=normalizeTWWorkflow(defaultTWWorkflow);await tx`INSERT INTO twco_workflows(unit_id,id,name,definition) VALUES(${unit},${crypto.randomUUID()},${w.name},${JSON.stringify(w.definition)}::jsonb)`}
+   const upgrade=await tx`INSERT INTO twco_triage_upgrade(unit_id) VALUES(${unit}) ON CONFLICT DO NOTHING RETURNING unit_id`;
+   if(upgrade.length&&!marker.length){const w=normalizeTWWorkflow(defaultTWWorkflow);const starter=await tx`UPDATE twco_workflows SET name=${w.name},definition=${JSON.stringify(w.definition)}::jsonb,revision=revision+1 WHERE unit_id=${unit} AND name='Atendimento principal' AND active=false AND revision=1 AND jsonb_array_length(definition->'nodes')=2 RETURNING id`;if(!starter.length){await tx`UPDATE twco_workflows SET name=LEFT(name,70)||' · versão anterior',active=false,revision=revision+1 WHERE unit_id=${unit} AND name=${w.name}`;await tx`INSERT INTO twco_workflows(unit_id,id,name,definition) VALUES(${unit},${crypto.randomUUID()},${w.name},${JSON.stringify(w.definition)}::jsonb)`}}
   });
   const rows=await sql`SELECT * FROM twco_workflows WHERE unit_id=${unit} ORDER BY created_at,id`;
-  return reply({workflows:rows.map(pack),pilot:{active:0},realSendEnabled:false});
+  return reply({workflows:rows.map(pack),pilot:{active:0},realSendEnabled:triageBridgeReady(actor.unit)});
  }
  if(req.method!=="POST")return reply({error:"Método inválido."},405);
  const raw=await req.text();if(raw.length>150000)return reply({error:"Limite de dados excedido."},413);
@@ -292,12 +365,12 @@ async function twcoWorkflowRoute(req,path,actor){
  if(action==="simulate"){
   if(typeof body.input!=="string"||body.input.length>1000||body.state!==null&&body.state!==undefined&&(!plain(body.state)||JSON.stringify(body.state).length>20000))return reply({error:"Dados de simulação inválidos."},400);
   const state=body.state?{...body.state}:null;
-  return reply(await advanceTWWorkflow(w.definition,state,body.input,async()=>({confirmed:false,count:0,equipment_ids:[],reason:"twco_schedule_not_verified"})));
+  const result=await advanceTWWorkflow(w.definition,state,body.input,async()=>({confirmed:false,count:0,equipment_ids:[],reason:"twco_schedule_not_verified"}));return reply({...result,summary:summarizeTWWorkflow(w.definition,result.state)});
  }
  if(action==="duplicate"){
   const [copy]=await sql`INSERT INTO twco_workflows(unit_id,id,name,definition) VALUES(${unit},${crypto.randomUUID()},${(w.name+" (cópia)").slice(0,100)},${JSON.stringify(w.definition)}::jsonb) RETURNING *`;return reply(pack(copy),201);
  }
- if(action==="activate")return reply({error:"Conecte e valide o WhatsApp e a execução automática desta unidade antes de ativar envios reais."},409);
+ if(action==="activate"){if(!triageBridgeReady(actor.unit))return reply({error:"Conecte e valide o WhatsApp e a execução automática desta unidade antes de ativar envios reais."},409);if(body.confirm!==true)return reply({error:"Confirme a ativação."},400);return await sql.begin(async tx=>{await tx`SELECT id FROM twco_app_state WHERE id=${unit} FOR UPDATE`;await tx`UPDATE twco_workflows SET active=false WHERE unit_id=${unit}`;const [activated]=await tx`UPDATE twco_workflows SET active=true WHERE unit_id=${unit} AND id=${id} RETURNING *`;return activated?reply(pack(activated)):reply({error:"Automação não encontrada."},404)})}
  if(action==="deactivate"){await sql`UPDATE twco_workflows SET active=false WHERE unit_id=${unit} AND id=${id}`;return reply({ok:true})}
  if(action==="delete"){const rows=await sql`DELETE FROM twco_workflows WHERE unit_id=${unit} AND id=${id} AND active=false RETURNING id`;return rows.length?reply({ok:true}):reply({error:"Desative a automação antes de excluir."},409)}
  const next=normalize(body);
@@ -309,8 +382,9 @@ async function twcoWorkflowRoute(req,path,actor){
 
 export async function twcoApi(req:Request){
  const path=new URL(req.url).pathname.slice("/twco/api/".length);
- if(req.method==="POST"&&req.headers.get("origin")!=="https://guindasilva-testes-production.up.railway.app")return reply({error:"Origem inválida"},403);
+ if(!path.startsWith("triage-inbound/")&&req.method==="POST"&&req.headers.get("origin")!=="https://guindasilva-testes-production.up.railway.app")return reply({error:"Origem inválida"},403);
  try{
+ if(path.startsWith("triage-inbound/"))return await triageInbound(req,path.slice("triage-inbound/".length));
  if(path==="android-version"||path==="android-apk")return await androidRelease(req,path);
  if(path==="customer-approval")return await customerApproval(req);
  if(path==="login"&&req.method==="POST"){
@@ -332,6 +406,7 @@ export async function twcoApi(req:Request){
  if(path==="me"&&req.method==="GET")return reply({user:publicAccount(identity)});
  if(path==="master-summary"&&req.method==="GET"){if(actor.role!=="master")return reply({error:"Acesso exclusivo do Master."},403);return await masterSummary(req,actor)}
  if(path==="workflows"||path.startsWith("workflows/")){if(actor.role!=="master")return reply({error:"Acesso exclusivo do Master."},403);return await twcoWorkflowRoute(req,path,actor);}
+ if(path==="triage")return await readTriage(req,actor);
  if(path==="team"){if(actor.role!=="master")return reply({error:"Apenas o Master pode gerenciar a equipe."},403);return await teamRoute(req)}
  if(path==="mechanic-jobs"||path==="mechanic-action"||path==="mechanic-history"||path==="mechanic-price"){if(actor.role!=="mechanic")return reply({error:"Acesso exclusivo do mecânico."},403);return await mechanicRoute(req,path,actor)}
  if(actor.role==="mechanic")return reply({error:"Acesso restrito à área técnica."},403);
