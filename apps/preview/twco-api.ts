@@ -428,7 +428,7 @@ function twWaPhone(s){const v=String(s?.me?.id||s?.me?.jid||s?.phone||s?.phoneNu
 const twWaPublic=(row,status,phone=row.phone)=>({id:row.id,name:row.name,phone:phone||null,status,enabled:row.enabled});
 async function twWaSession(row){
  const wa=twWaGateway(row.session_id);let original;
- try{const s=await wa.session();if(s&&(s.status||s.state))return s}catch(e){original=e}
+ try{const s=await wa.session();if(s&&(s.status||s.state)&&!["error","unavailable","unknown"].includes(String(s.status||s.state).toLowerCase()))return s}catch(e){original=e}
  const rows=await wa.sessions();if(!Array.isArray(rows))throw original||Error("Resposta inválida");
  const found=rows.find(s=>s.sessionId===row.session_id||s.id===row.session_id);
  if(!found)throw Object.assign(Error("Sessão não encontrada"),{status:404});
@@ -542,7 +542,7 @@ async function twWaPrepare(tx,event){
  const s=decodeState(locked.state),phone=triagePhone(payload.phone);
  let client=s.clients.find(c=>c.whatsappJid===event.jid&&c.whatsappSession===event.session_id)|| (phone?s.clients.find(c=>triagePhone(c.phone)===phone&&(!c.whatsappSession||c.whatsappSession===event.session_id)):null);
  if(!client){if(s.clients.length>=3000)throw Error("Limite de contatos");client={id:crypto.randomUUID(),name:payload.name||phone||"Contato WhatsApp",phone:phone||"",cpf:"",createdAt:now};s.clients.push(client)}
- client.whatsappJid=event.jid;client.whatsappSession=event.session_id;
+ client.whatsappJid=event.jid;client.whatsappSession=event.session_id;client.whatsappConnection=conn.id;
  const [active]=await tx`SELECT * FROM twco_workflows WHERE unit_id=${unit} AND active=true ORDER BY created_at LIMIT 1`;
  const [prev]=await tx`SELECT * FROM twco_triage_sessions WHERE unit_id=${unit} AND client_id=${client.id} FOR UPDATE`;
  const old=prev?triageJson(prev.state):null,def=active?triageJson(active.definition):null;
@@ -571,7 +571,7 @@ async function twWaFinish(event,result,status){
  if(client&&status==="sent"&&result.reply&&s.messages.length<3000)s.messages.push({id:crypto.randomUUID(),clientId:client.id,client:client.name,direction:"outgoing",createdAt:now,text:result.reply.text+(result.reply.options?.length?"\n\n"+result.reply.options.map(o=>o.label).join("\n"):""),status:"sent",source:"automation"});
  if(client&&status==="unknown"){
  const incoming=[...s.messages].reverse().find(m=>m.clientId===client.id&&m.direction==="incoming");if(incoming){incoming.triagePending=false;incoming.triageHandoff=true}
- await tx`UPDATE twco_triage_sessions SET state=jsonb_set(state,'{step}','"human"'::jsonb),updated_at=now() WHERE unit_id=${event.unit_id} AND client_id=${client.id}`;
+ await tx`UPDATE twco_triage_sessions SET state=jsonb_set(state,'{step}','"human"'::jsonb),summary=jsonb_set(summary,'{stage}','"handoff"'::jsonb),updated_at=now() WHERE unit_id=${event.unit_id} AND client_id=${client.id}`;
  }
  await tx`UPDATE twco_app_state SET state=${JSON.stringify(s)}::jsonb,revision=revision+1,updated_at=now() WHERE id=${event.unit_id}`;
  await tx`UPDATE twco_wa_events SET status=${status},updated_at=now() WHERE session_id=${event.session_id} AND message_id=${event.message_id}`;
@@ -609,6 +609,8 @@ async function twWaHumanSend(req,actor){
  await initializeTwWaQueue();const unit=stateId(actor);
  const [row]=await sql`SELECT state::text AS state FROM twco_app_state WHERE id=${unit}`;const s=decodeState(row.state),client=s.clients.find(c=>c.id===b.client);
  if(!client||!twWaJid(client.whatsappJid))return reply({error:"Contato sem conversa WhatsApp vinculada."},409);
+ const [inbound]=await sql`SELECT jid,session_id FROM twco_wa_events WHERE unit_id=${unit} AND client_id=${client.id} AND jid=${client.whatsappJid} AND session_id=${client.whatsappSession} LIMIT 1`;
+ if(!inbound)return reply({error:"Contato sem mensagem recebida neste WhatsApp."},409);
  const [conn]=await sql`SELECT * FROM twco_wa_connections WHERE unit_id=${unit} AND session_id=${client.whatsappSession} AND enabled=true`;
  if(!conn)return reply({error:"WhatsApp desconectado."},409);
  try{if(twWaStatus(await twWaSession(conn))!=="connected")return reply({error:"WhatsApp desconectado."},409);
