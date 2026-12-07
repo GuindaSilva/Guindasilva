@@ -577,7 +577,9 @@ async function twWaConnected(unit){
  const all=await Promise.all(rows.map(async row=>{try{return twWaStatus(await twWaSession(row))==="connected"?row:null}catch{return null}}));return all.filter(Boolean);
 }
 async function twWaReady(unit){return (await twWaConnected(unit)).length>0}
-async function twWaActivateHooks(unit){
+const twWaHookTasks=new Map();
+async function twWaActivateHooks(unit){if(twWaHookTasks.has(unit))return twWaHookTasks.get(unit);const task=twWaEnsureHooks(unit).finally(()=>twWaHookTasks.delete(unit));twWaHookTasks.set(unit,task);return task}
+async function twWaEnsureHooks(unit){
  const rows=await twWaConnected(unit);if(!rows.length)throw Error("Conecte um WhatsApp nesta unidade antes de ativar.");
  for(const row of rows){const wa=twWaGateway(row.session_id);try{const hooks=await wa.hooks();if(!Array.isArray(hooks))throw Error("Webhook inválido");if(!hooks.some(h=>h.name==="TW System triagem"&&h.url===twWaHookURL&&h.isActive===true&&h.events?.includes("message.received")))await wa.addHook({name:"TW System triagem",url:twWaHookURL,secret:twWaHookSecret(row.session_id),events:["message.received"]});const verified=await wa.hooks();if(!Array.isArray(verified)||!verified.some(h=>h.name==="TW System triagem"&&h.url===twWaHookURL&&h.isActive===true&&h.events?.includes("message.received")))throw Error("Webhook não confirmado")}catch(e){console.warn("TWCO webhook setup failed",e.status||e.name);throw Error("O gateway não confirmou a recepção de mensagens. Tente ativar novamente.")}}
 }
@@ -706,7 +708,9 @@ async function twWaHumanSend(req,actor){
  await sql.begin(async tx=>{const [locked]=await tx`SELECT state::text AS state FROM twco_app_state WHERE id=${unit} FOR UPDATE`;const next=decodeState(locked.state);if(next.messages.length>=3000)throw Error("Limite de mensagens");next.messages.push({id:crypto.randomUUID(),clientId:client.id,client:client.name,direction:"outgoing",createdAt:new Date().toISOString(),text:b.text.trim(),status:"sent",source:"human"});await tx`UPDATE twco_app_state SET state=${JSON.stringify(next)}::jsonb,revision=revision+1,updated_at=now() WHERE id=${unit}`;});return reply({ok:true});
  }catch{return reply({error:"Envio não confirmado. Confira o WhatsApp antes de tentar novamente."},503)}
 }
-if(twWaConfigured()&&authConfigured())setInterval(()=>void twWaRunQueue(),3000);
+let twWaMaintaining=false;
+async function twWaMaintainHooks(){if(twWaMaintaining)return;twWaMaintaining=true;try{await initializeTriage();const rows=await sql`SELECT DISTINCT unit_id FROM twco_workflows WHERE active=true`;for(const row of rows){const unit=Number(row.unit_id)===2?"twi":"twco";try{if(await twWaReady(unit))await twWaActivateHooks(unit)}catch(e){console.warn("TWCO webhook maintenance unavailable",unit,e.status||e.name)}}}catch(e){console.warn("TWCO hook maintenance failed",e.code||e.name)}finally{twWaMaintaining=false}}
+if(twWaConfigured()&&authConfigured()){setInterval(()=>void twWaRunQueue(),3000);setInterval(()=>void twWaMaintainHooks(),60000);}
 
 export async function twcoApi(req:Request){
  const path=new URL(req.url).pathname.slice("/twco/api/".length);
