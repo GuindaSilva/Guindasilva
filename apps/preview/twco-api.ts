@@ -1,3 +1,4 @@
+import {normalizeWorkflow as normalizeTWWorkflow,advanceWorkflow as advanceTWWorkflow,mainWorkflow as defaultTWWorkflow} from "./twco-workflow-engine.mjs";
 import { SQL } from "bun";
 import {isDeepStrictEqual} from "node:util";
 import {createHmac,timingSafeEqual,randomBytes,createHash,scryptSync} from "node:crypto";
@@ -254,7 +255,57 @@ async function paymentRoute(req,actor){if(req.method!=="POST")return reply({erro
 
 function unitDate(v){if(!v)return "";if(typeof v==="number")v=new Date(v<1e12?v*1000:v).toISOString();if(typeof v!=="string")return "";const br=v.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:\D|$)/);if(br)return br[3]+"-"+br[2].padStart(2,"0")+"-"+br[1].padStart(2,"0");if(/^\d{4}-\d{2}-\d{2}$/.test(v))return v;const d=new Date(v);return isNaN(d.getTime())?"":new Intl.DateTimeFormat("sv-SE",{timeZone:"America/Sao_Paulo",year:"numeric",month:"2-digit",day:"2-digit"}).format(d)}
 function unitMetrics(state,from,to){const within=d=>!!d&&d>=from&&d<=to;const orders=state.orders.filter(o=>within(unitDate(o.createdAt)||unitDate(o.events?.[0]?.at)));let revenue=0;for(const o of state.orders){const parts=o.paymentPlan?o.paymentPlan.parts.filter(p=>p.confirmedAt):o.stage===6?[{cents:o.paid||0,confirmedAt:o.paidAt||o.completedAt||o.events?.findLast(x=>/^pagamento registrado/i.test(x.text||""))?.at}]:[];for(const p of parts)if(within(unitDate(p.confirmedAt)))revenue+=p.cents}const customers=new Set(orders.map(o=>state.vehicles.find(v=>v.id===o.vehicle)?.client).filter(Boolean));for(const c of state.clients)if(within(unitDate(c.createdAt)))customers.add(c.id);return {revenue,vehicles:new Set(orders.map(o=>o.vehicle)).size,active:new Set(state.orders.filter(o=>o.stage<6).map(o=>o.vehicle)).size,approvals:state.orders.filter(o=>o.stage===2).length,ready:state.orders.filter(o=>o.stage===5).length,customers:customers.size,receivable:state.orders.filter(o=>[4,5].includes(o.stage)).reduce((n,o)=>n+Math.max(0,workflowTotal(o)-(o.paid||0)),0)}}
-async function masterSummary(req){await initialize();const p=new URL(req.url).searchParams,from=p.get("from")||"",to=p.get("to")||"";if(!/^\d{4}-\d{2}-\d{2}$/.test(from)||!/^\d{4}-\d{2}-\d{2}$/.test(to)||from>to)return reply({error:"Período inválido."},400);const rows=await sql`SELECT id,revision,state::text AS state FROM twco_app_state WHERE id IN (1,2) ORDER BY id`;if(rows.length!==2)throw Error("Missing unit");return reply({units:rows.map(row=>({unit:Number(row.id)===1?"twco":"twi",...unitMetrics(stateResponse(row).state,from,to)}))})}
+async function masterSummary(req,actor){await initialize();const p=new URL(req.url).searchParams,from=p.get("from")||"",to=p.get("to")||"";if(!/^\d{4}-\d{2}-\d{2}$/.test(from)||!/^\d{4}-\d{2}-\d{2}$/.test(to)||from>to)return reply({error:"Período inválido."},400);const rows=await sql`SELECT id,revision,state::text AS state FROM twco_app_state WHERE id=${stateId(actor)}`;if(rows.length!==1)throw Error("Missing unit");return reply({units:rows.map(row=>({unit:Number(row.id)===1?"twco":"twi",...unitMetrics(stateResponse(row).state,from,to)}))})}
+
+
+async function twcoWorkflowRoute(req,path,actor){
+ if(actor.role!=="master")return reply({error:"Acesso exclusivo do Master."},403);
+ const unit=stateId(actor);
+ await initialize();
+ await sql`CREATE TABLE IF NOT EXISTS twco_workflows (unit_id integer NOT NULL CHECK(unit_id IN (1,2)), id uuid NOT NULL, name text NOT NULL, definition jsonb NOT NULL, active boolean NOT NULL DEFAULT false, revision integer NOT NULL DEFAULT 1, created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(unit_id,id))`;
+ const pack=w=>({id:w.id,name:w.name,definition:typeof w.definition==="string"?JSON.parse(w.definition):w.definition,active:w.active,revision:Number(w.revision)});
+ if(path==="workflows"&&req.method==="GET"){
+  await sql`CREATE TABLE IF NOT EXISTS twco_workflow_catalog (unit_id integer PRIMARY KEY CHECK(unit_id IN (1,2)))`;
+  await sql.begin(async tx=>{
+   const marker=await tx`INSERT INTO twco_workflow_catalog(unit_id) VALUES(${unit}) ON CONFLICT DO NOTHING RETURNING unit_id`;
+   if(marker.length){const w=normalizeTWWorkflow(defaultTWWorkflow);await tx`INSERT INTO twco_workflows(unit_id,id,name,definition) VALUES(${unit},${crypto.randomUUID()},${w.name},${JSON.stringify(w.definition)}::jsonb)`}
+  });
+  const rows=await sql`SELECT * FROM twco_workflows WHERE unit_id=${unit} ORDER BY created_at,id`;
+  return reply({workflows:rows.map(pack),pilot:{active:0},realSendEnabled:false});
+ }
+ if(req.method!=="POST")return reply({error:"Método inválido."},405);
+ const raw=await req.text();if(raw.length>150000)return reply({error:"Limite de dados excedido."},413);
+ let body;try{body=JSON.parse(raw||"{}")}catch{return reply({error:"Dados inválidos."},400)}
+ const normalize=value=>{try{return normalizeTWWorkflow(value)}catch(err){throw Object.assign(Error(err.message),{workflowValidation:true})}};
+ try{
+ if(path==="workflows"){
+  const w=normalize(body),id=crypto.randomUUID();
+  const [row]=await sql`INSERT INTO twco_workflows(unit_id,id,name,definition) VALUES(${unit},${id},${w.name},${JSON.stringify(w.definition)}::jsonb) RETURNING *`;
+  return reply(pack(row),201);
+ }
+ const m=path.match(/^workflows\/([0-9a-f-]{36})(?:\/(simulate|duplicate|activate|deactivate|delete))?$/i);
+ if(!m||!/^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.test(m[1]))return reply({error:"Rota inválida."},404);
+ const [,id,action]=m;
+ const [row]=await sql`SELECT * FROM twco_workflows WHERE unit_id=${unit} AND id=${id}`;
+ if(!row)return reply({error:"Automação não encontrada."},404);
+ const w=pack(row);
+ if(action==="simulate"){
+  if(typeof body.input!=="string"||body.input.length>1000||body.state!==null&&body.state!==undefined&&(!plain(body.state)||JSON.stringify(body.state).length>20000))return reply({error:"Dados de simulação inválidos."},400);
+  const state=body.state?{...body.state}:null;
+  return reply(await advanceTWWorkflow(w.definition,state,body.input,async()=>({confirmed:false,count:0,equipment_ids:[],reason:"twco_schedule_not_verified"})));
+ }
+ if(action==="duplicate"){
+  const [copy]=await sql`INSERT INTO twco_workflows(unit_id,id,name,definition) VALUES(${unit},${crypto.randomUUID()},${(w.name+" (cópia)").slice(0,100)},${JSON.stringify(w.definition)}::jsonb) RETURNING *`;return reply(pack(copy),201);
+ }
+ if(action==="activate")return reply({error:"Conecte e valide o WhatsApp e a execução automática desta unidade antes de ativar envios reais."},409);
+ if(action==="deactivate"){await sql`UPDATE twco_workflows SET active=false WHERE unit_id=${unit} AND id=${id}`;return reply({ok:true})}
+ if(action==="delete"){const rows=await sql`DELETE FROM twco_workflows WHERE unit_id=${unit} AND id=${id} AND active=false RETURNING id`;return rows.length?reply({ok:true}):reply({error:"Desative a automação antes de excluir."},409)}
+ const next=normalize(body);
+ if(!Number.isInteger(body.revision)||body.revision!==w.revision)return reply({error:"Automação alterada em outra sessão. Reabra o editor."},409);
+ const rows=await sql`UPDATE twco_workflows SET name=${next.name},definition=${JSON.stringify(next.definition)}::jsonb,revision=revision+1 WHERE unit_id=${unit} AND id=${id} AND revision=${body.revision} RETURNING *`;
+ return rows.length?reply(pack(rows[0])):reply({error:"Automação alterada em outra sessão. Reabra o editor."},409);
+ }catch(err){if(err?.workflowValidation)return reply({error:err.message},400);throw err}
+}
 
 export async function twcoApi(req:Request){
  const path=new URL(req.url).pathname.slice("/twco/api/".length);
@@ -279,7 +330,8 @@ export async function twcoApi(req:Request){
  const authorizedResponse=await (async()=>{
  if(path==="account-password")return await changeOwnPassword(req,actor);
  if(path==="me"&&req.method==="GET")return reply({user:publicAccount(identity)});
- if(path==="master-summary"&&req.method==="GET"){if(actor.role!=="master")return reply({error:"Acesso exclusivo do Master."},403);return await masterSummary(req)}
+ if(path==="master-summary"&&req.method==="GET"){if(actor.role!=="master")return reply({error:"Acesso exclusivo do Master."},403);return await masterSummary(req,actor)}
+ if(path==="workflows"||path.startsWith("workflows/")){if(actor.role!=="master")return reply({error:"Acesso exclusivo do Master."},403);return await twcoWorkflowRoute(req,path,actor);}
  if(path==="team"){if(actor.role!=="master")return reply({error:"Apenas o Master pode gerenciar a equipe."},403);return await teamRoute(req)}
  if(path==="mechanic-jobs"||path==="mechanic-action"||path==="mechanic-history"||path==="mechanic-price"){if(actor.role!=="mechanic")return reply({error:"Acesso exclusivo do mecânico."},403);return await mechanicRoute(req,path,actor)}
  if(actor.role==="mechanic")return reply({error:"Acesso restrito à área técnica."},403);
