@@ -252,8 +252,56 @@ function paymentChange(o,x,actor,now){
  if(p.parts.every(y=>y.confirmedAt)){o.stage=6;o.paidAt=now;o.completedAt=now;o.events.push({text:"Atendimento finalizado · pagamento integral confirmado",at:now,actorId:actor.id})}
  return null
 }
+
+let fiscalInit;
+async function initializeFiscal(){await initialize();if(!fiscalInit)fiscalInit=(async()=>{
+ await sql`CREATE TABLE IF NOT EXISTS twco_fiscal_settings(unit_id integer PRIMARY KEY CHECK(unit_id IN (1,2)),data jsonb NOT NULL DEFAULT '{}'::jsonb,updated_at timestamptz NOT NULL DEFAULT now())`;
+ await sql`CREATE TABLE IF NOT EXISTS twco_fiscal_documents(unit_id integer NOT NULL CHECK(unit_id IN (1,2)),id uuid NOT NULL,source_key text NOT NULL,kind text NOT NULL CHECK(kind IN ('nfse','nfe','review')),status text NOT NULL DEFAULT 'draft',payload jsonb NOT NULL,created_by text NOT NULL,created_at timestamptz NOT NULL DEFAULT now(),updated_at timestamptz NOT NULL DEFAULT now(),PRIMARY KEY(unit_id,id),UNIQUE(unit_id,source_key,kind))`;
+ })().catch(e=>{fiscalInit=undefined;throw e});await fiscalInit}
+const fiscalText=(x,max=200)=>typeof x==="string"?x.trim().slice(0,max):"";
+function fiscalItems(items){if(!Array.isArray(items)||!items.length||items.length>100)throw Error("Informe de 1 a 100 itens.");
+ return items.map(x=>{const description=fiscalText(x?.description,500),kind=x?.kind,quantity=x?.quantity,unitCents=x?.unitCents;if(!description||!["Peça","Serviço","Outro"].includes(kind)||!Number.isInteger(quantity)||quantity<1||quantity>1000||!Number.isSafeInteger(unitCents)||unitCents<0||unitCents>100000000||!Number.isSafeInteger(quantity*unitCents))throw Error("Confira descrição, tipo, quantidade e valor dos itens.");return {description,kind,quantity,unitCents,cents:quantity*unitCents}})}
+function fiscalGroups(items){const groups={nfse:[],nfe:[],review:[]};for(const x of items){groups[x.kind==="Serviço"?"nfse":x.kind==="Peça"?"nfe":"review"].push(x)}return Object.entries(groups).filter(([,rows])=>rows.length).map(([kind,rows])=>({kind,items:rows,total:rows.reduce((n,x)=>n+x.cents,0)}))}
+async function fiscalInsert(tx,unit,source,actor,payload,items){
+ const out=[];for(const group of fiscalGroups(items)){const data={...payload,items:group.items,totalCents:group.total};const [row]=await tx`INSERT INTO twco_fiscal_documents(unit_id,id,source_key,kind,payload,created_by) VALUES(${unit},${crypto.randomUUID()},${source},${group.kind},${JSON.stringify(data)}::jsonb,${actor.id}) ON CONFLICT(unit_id,source_key,kind) DO NOTHING RETURNING id`;if(row)out.push(row.id)}
+ return out;
+}
+async function fiscalFromPayment(tx,actor,state,o){
+ const v=state.vehicles.find(v=>v.id===o.vehicle),client=state.clients.find(c=>c.id===v?.client);
+ const items=o.items.map(x=>{const quantity=Number.isInteger(x.quantity)&&x.quantity>0?x.quantity:1;const exact=Number.isSafeInteger(x.unitCents)&&x.unitCents*quantity===x.cents;return {description:x.description,kind:["Serviço","Peça"].includes(x.kind)?x.kind:"Outro",quantity:exact?quantity:1,unitCents:exact?x.unitCents:x.cents,cents:x.cents}});
+ if(!items.length)return [];
+ return fiscalInsert(tx,stateId(actor),"order:"+o.id,actor,{origin:"payment",orderId:o.id,orderNumber:o.number,clientId:client?.id||null,recipient:{name:client?.name||"",document:client?.cpf||"",phone:client?.phone||""},vehicle:{model:v?.model||"",plate:v?.plate||""},paymentConfirmedAt:o.paidAt||null,sendWhatsApp:true},items);
+}
+function fiscalPack(row){return {id:row.id,kind:row.kind,status:row.status,...triageJson(row.payload),createdAt:row.created_at,updatedAt:row.updated_at}}
+async function fiscalRoute(req,path,actor){
+ if(!["master","attendant"].includes(actor.role))return reply({error:"Acesso restrito."},403);
+ await initializeFiscal();const unit=stateId(actor);
+ if(path==="fiscal"&&req.method==="GET"){const rows=await sql`SELECT * FROM twco_fiscal_documents WHERE unit_id=${unit} ORDER BY created_at DESC,id LIMIT 1000`;const [cfg]=await sql`SELECT data FROM twco_fiscal_settings WHERE unit_id=${unit}`;return reply({documents:rows.map(fiscalPack),settings:cfg?triageJson(cfg.data):{},issuerReady:false,environment:"homologacao"})}
+ if(req.method!=="POST")return reply({error:"Método inválido."},405);
+ const raw=await req.text();if(raw.length>100000)return reply({error:"Dados muito extensos."},413);let b;try{b=JSON.parse(raw)}catch{return reply({error:"Dados inválidos."},400)}
+ if(path==="fiscal/settings"){
+ if(actor.role!=="master")return reply({error:"Configuração exclusiva do Master."},403);
+ const data={legalName:fiscalText(b.legalName),cnpj:fiscalText(b.cnpj).replace(/\D/g,""),ie:fiscalText(b.ie,30),im:fiscalText(b.im,30),regime:fiscalText(b.regime,80),city:fiscalText(b.city,100),cityCode:fiscalText(b.cityCode,7),address:fiscalText(b.address,300),serviceCode:fiscalText(b.serviceCode,30),email:fiscalText(b.email,200)};
+ if(!data.legalName||!/^\d{14}$/.test(data.cnpj)||!data.city||!/^\d{7}$/.test(data.cityCode)||!data.regime)return reply({error:"Informe razão social, CNPJ, município, código IBGE e regime tributário."},400);
+ await sql`INSERT INTO twco_fiscal_settings(unit_id,data) VALUES(${unit},${JSON.stringify(data)}::jsonb) ON CONFLICT(unit_id) DO UPDATE SET data=EXCLUDED.data,updated_at=now()`;return reply({ok:true});
+ }
+ if(path==="fiscal"){
+ try{if(typeof b.requestId!=="string"||!(/^[0-9a-f-]{36}$/i.test(b.requestId)))throw Error("Solicitação inválida.");
+ const recipient={name:fiscalText(b.recipient?.name),document:fiscalText(b.recipient?.document,30).replace(/\D/g,""),phone:fiscalText(b.recipient?.phone,30),email:fiscalText(b.recipient?.email),address:fiscalText(b.recipient?.address,500)};
+ let clientId=null;if(b.clientId){const [row]=await sql`SELECT state::text AS state FROM twco_app_state WHERE id=${unit}`;const client=decodeState(row.state).clients.find(c=>c.id===b.clientId);if(!client)throw Error("Cliente não encontrado nesta unidade.");clientId=client.id;recipient.name=recipient.name||client.name;recipient.document=recipient.document||(client.cpf||"").replace(/\D/g,"");recipient.phone=recipient.phone||client.phone||""}
+ if(!recipient.name||recipient.document&&!/^(?:\d{11}|\d{14})$/.test(recipient.document))throw Error("Confira o destinatário e o CPF/CNPJ.");
+ const items=fiscalItems(b.items);if(items.some(x=>x.kind==="Outro"))throw Error("Selecione produto ou serviço.");
+ const created=await sql.begin(tx=>fiscalInsert(tx,unit,"manual:"+b.requestId,actor,{origin:"manual",clientId,recipient,sendWhatsApp:b.sendWhatsApp===true,financialRequested:b.financialRequested===true,notes:fiscalText(b.notes,1000)},items));return reply({ok:true,created},201);
+ }catch(e){return reply({error:e.message||"Dados inválidos."},400)}
+ }
+ const m=path.match(/^fiscal\/([0-9a-f-]{36})\/(validate|issue)$/i);
+ if(m){const [row]=await sql`SELECT * FROM twco_fiscal_documents WHERE unit_id=${unit} AND id=${m[1]}`;if(!row)return reply({error:"Documento não encontrado."},404);if(m[2]==="issue")return reply({error:"Emissão oficial bloqueada: configure certificado A1, regras fiscais e valide a integração em homologação."},409);
+ const doc=fiscalPack(row),[cfg]=await sql`SELECT data FROM twco_fiscal_settings WHERE unit_id=${unit}`;const settings=cfg?triageJson(cfg.data):{};const problems=[];if(!settings.cnpj)problems.push("Configurar emitente da unidade");if(!doc.recipient?.name)problems.push("Informar destinatário");if(!/^(?:\d{11}|\d{14})$/.test(String(doc.recipient?.document||"").replace(/\D/g,"")))problems.push("Conferir CPF/CNPJ do destinatário");if(doc.kind==="review")problems.push("Classificar itens como produto ou serviço");if(doc.kind==="nfe")problems.push("Validar NCM, CFOP, CST/CSOSN e tributos dos produtos");if(doc.kind==="nfse")problems.push("Validar código do serviço, município e incidência tributária");problems.push("Certificado A1 e autorização em homologação pendentes");return reply({ready:false,problems})}
+ return reply({error:"Rota inválida."},404)
+}
+
 async function paymentRoute(req,actor){if(req.method!=="POST")return reply({error:"Método inválido"},405);const raw=await req.text();if(raw.length>12000)return reply({error:"Dados inválidos."},400);const x=JSON.parse(raw);if(!plain(x)||typeof x.id!=="string")return reply({error:"Atendimento inválido."},400);
- return await sql.begin(async tx=>{const [row]=await tx`SELECT revision,state::text AS state FROM twco_app_state WHERE id=${stateId(actor)} FOR UPDATE`;const {state}=stateResponse(row),o=state.orders.find(o=>o.id===x.id);if(!o)return reply({error:"Atendimento não encontrado."},404);const error=paymentChange(o,x,actor,new Date().toISOString());if(error)return reply({error},409);if(!valid(state))return reply({error:"Pagamento inválido."},400);const json=JSON.stringify(state);if(json.length>15000000)return reply({error:"Limite de armazenamento excedido."},413);const [saved]=await tx`UPDATE twco_app_state SET state=${json}::jsonb,revision=revision+1,updated_at=now() WHERE id=${stateId(actor)} RETURNING revision,state::text AS state`;return reply(stateResponse(saved))})
+ await initializeFiscal();return await sql.begin(async tx=>{const [row]=await tx`SELECT revision,state::text AS state FROM twco_app_state WHERE id=${stateId(actor)} FOR UPDATE`;const {state}=stateResponse(row),o=state.orders.find(o=>o.id===x.id);if(!o)return reply({error:"Atendimento não encontrado."},404);const priorStage=o.stage;const error=paymentChange(o,x,actor,new Date().toISOString());if(error)return reply({error},409);if(!valid(state))return reply({error:"Pagamento inválido."},400);const json=JSON.stringify(state);if(json.length>15000000)return reply({error:"Limite de armazenamento excedido."},413);const [saved]=await tx`UPDATE twco_app_state SET state=${json}::jsonb,revision=revision+1,updated_at=now() WHERE id=${stateId(actor)} RETURNING revision,state::text AS state`;const fiscalCreated=priorStage===5&&o.stage===6?await fiscalFromPayment(tx,actor,state,o):[];return reply({...stateResponse(saved),fiscalCreated})})
 }
 
 
@@ -662,6 +710,7 @@ export async function twcoApi(req:Request){
  }
  if(path==="model-photo"&&req.method==="GET")return await modelPhoto(new URL(req.url).searchParams.get("model")||"");
  await initialize();
+ if(path==="fiscal"||path.startsWith("fiscal/"))return await fiscalRoute(req,path,actor);
  if(path==="payment")return await paymentRoute(req,actor);
  if(path==="state"&&req.method==="GET"){const [row]=await sql`SELECT revision,state::text AS state FROM twco_app_state WHERE id=${stateId(actor)}`;return reply(stateResponse(row))}
  if(path==="state"&&req.method==="POST"){
