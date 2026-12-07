@@ -399,6 +399,88 @@ async function twcoWorkflowRoute(req,path,actor){
  }catch(err){if(err?.workflowValidation)return reply({error:err.message},400);throw err}
 }
 
+
+let twWaInit;
+async function initializeTwWa(){
+ await initialize();
+ if(!twWaInit)twWaInit=(async()=>{
+ await sql`CREATE TABLE IF NOT EXISTS twco_wa_connections (id uuid PRIMARY KEY, unit_id integer NOT NULL CHECK(unit_id IN (1,2)), name text NOT NULL, session_id text NOT NULL UNIQUE, phone text, enabled boolean NOT NULL DEFAULT true, created_at timestamptz NOT NULL DEFAULT now())`;
+ })().catch(e=>{twWaInit=undefined;throw e});
+ await twWaInit;
+}
+function twWaConfigured(){return !!(Bun.env.TWCO_WAKG_URL&&Bun.env.TWCO_WAKG_API_KEY)}
+function twWaGateway(session,fetcher=fetch){
+ if(!/^twco-(twco|twi)-[0-9a-f-]{36}$/.test(session))throw Error("Sessão inválida");
+ const base=new URL(Bun.env.TWCO_WAKG_URL||"");
+ if(base.protocol!=="https:"&&!(base.protocol==="http:"&&base.hostname.endsWith(".railway.internal")))throw Error("Gateway inválido");
+ if(base.username||base.password||base.search||base.hash||!Bun.env.TWCO_WAKG_API_KEY)throw Error("Gateway indisponível");
+ const root=base.href.replace(/\/$/,"").replace(/\/api$/,"")+"/api";
+ const endpoint="/sessions/"+encodeURIComponent(session);
+ async function call(path,method="GET",body){
+ const res=await fetcher(root+path,{method,redirect:"error",headers:{"X-API-Key":Bun.env.TWCO_WAKG_API_KEY,...(body?{"Content-Type":"application/json"}:{})},body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(20000)});
+ if(!res.ok)throw Object.assign(Error("Gateway recusou a operação"),{status:res.status});
+ const x=await res.json();if(x?.status===false)throw Error("Operação não confirmada");return x?.data??x;
+ }
+ return {session:()=>call(endpoint),create:name=>call("/sessions","POST",{name,sessionId:session}),start:()=>call(endpoint+"/start","POST"),qr:()=>call(endpoint+"/qr"),logout:()=>call(endpoint+"/logout","POST")};
+}
+function twWaStatus(s){const v=String(s?.status||"").toLowerCase();return ["connected","open"].includes(v)?"connected":["connecting","scan_qr","qr","starting"].includes(v)?"connecting":"disconnected"}
+function twWaPhone(s){const v=String(s?.me?.id||s?.me?.jid||s?.phone||s?.phoneNumber||"").split("@")[0].split(":")[0].replace(/^\+/,"");return /^\d{8,15}$/.test(v)?"+"+v:null}
+const twWaPublic=(row,status,phone=row.phone)=>({id:row.id,name:row.name,phone:phone||null,status,enabled:row.enabled});
+async function twWaInfo(row){
+ if(!row.enabled)return twWaPublic(row,"disconnected");
+ try{const s=await twWaGateway(row.session_id).session(),status=twWaStatus(s),phone=twWaPhone(s)||row.phone;
+ if(phone&&phone!==row.phone)await sql`UPDATE twco_wa_connections SET phone=${phone} WHERE id=${row.id} AND unit_id=${row.unit_id}`;
+ return twWaPublic(row,status,phone);
+ }catch(e){return twWaPublic(row,e.status===404?"disconnected":"error")}
+}
+async function twWaRoute(req,path,actor){
+ if(!["master","attendant"].includes(actor.role))return reply({error:"Acesso restrito."},403);
+ await initializeTwWa();const unit=stateId(actor);
+ if(path==="connections/whatsapp"&&req.method==="GET"){
+ const rows=await sql`SELECT * FROM twco_wa_connections WHERE unit_id=${unit} ORDER BY created_at`;
+ return reply({configured:twWaConfigured(),connections:await Promise.all(rows.map(twWaInfo))});
+ }
+ if(path==="connections/whatsapp"&&req.method==="POST"){
+ if(!twWaConfigured())return reply({error:"Gateway WhatsApp ainda não configurado."},503);
+ const raw=await req.text();if(raw.length>2000)return reply({error:"Dados inválidos."},400);
+ let body;try{body=JSON.parse(raw)}catch{return reply({error:"Dados inválidos."},400)}
+ const name=typeof body?.name==="string"?body.name.trim():"";if(!name||name.length>100)return reply({error:"Informe o nome da conexão."},400);
+ return await sql.begin(async tx=>{
+ await tx`SELECT id FROM twco_app_state WHERE id=${unit} FOR UPDATE`;
+ const rows=await tx`SELECT id FROM twco_wa_connections WHERE unit_id=${unit}`;
+ if(rows.length>=10)return reply({error:"Limite de 10 conexões por unidade."},409);
+ const id=crypto.randomUUID(),session="twco-"+actor.unit+"-"+id;
+ const [row]=await tx`INSERT INTO twco_wa_connections(id,unit_id,name,session_id) VALUES(${id},${unit},${name},${session}) RETURNING *`;
+ return reply(twWaPublic(row,"disconnected"),201);
+ });
+ }
+ const m=path.match(/^connections\/whatsapp\/([0-9a-f-]{36})\/(pair|qr|disconnect)$/);if(!m)return reply({error:"Rota inválida."},404);
+ const [,id,action]=m;if((action==="qr"?req.method!=="GET":req.method!=="POST"))return reply({error:"Método inválido."},405);
+ const [row]=await sql`SELECT * FROM twco_wa_connections WHERE unit_id=${unit} AND id=${id}`;
+ if(!row)return reply({error:"Conexão não encontrada nesta unidade."},404);
+ if(!twWaConfigured())return reply({error:"Gateway WhatsApp ainda não configurado."},503);
+ try{
+ const wa=twWaGateway(row.session_id);
+ if(action==="pair"){
+ let session;try{session=await wa.session()}catch(e){if(e.status!==404)throw e;session=await wa.create((actor.unit==="twi"?"TWI":"TW&CO")+" · "+row.name)}
+ if(twWaStatus(session)==="disconnected")await wa.start();
+ await sql`UPDATE twco_wa_connections SET enabled=true WHERE unit_id=${unit} AND id=${id}`;
+ return reply({ok:true});
+ }
+ if(action==="qr"){
+ if(!row.enabled)return reply({error:"Inicie o pareamento."},409);
+ const session=await wa.session(),status=twWaStatus(session),phone=twWaPhone(session);
+ if(status==="connected"){if(phone)await sql`UPDATE twco_wa_connections SET phone=${phone} WHERE unit_id=${unit} AND id=${id}`;return reply({connected:true,phone:phone||row.phone||null})}
+ if(["STOPPED","LOGGED_OUT"].includes(String(session?.status).toUpperCase()))return reply({connected:false,stopped:true,image:null});
+ const qr=await wa.qr(),image=qr?.base64;
+ return reply({connected:false,image:typeof image==="string"&&image.length<2000000&&/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(image)?image:null});
+ }
+ try{await wa.logout()}catch(e){if(e.status!==404)throw e}
+ await sql`UPDATE twco_wa_connections SET enabled=false WHERE unit_id=${unit} AND id=${id}`;
+ return reply({ok:true});
+ }catch(e){return reply({error:action==="qr"?"QR ainda indisponível.":"O gateway não confirmou a operação. Tente novamente."},503)}
+}
+
 export async function twcoApi(req:Request){
  const path=new URL(req.url).pathname.slice("/twco/api/".length);
  if(!path.startsWith("triage-inbound/")&&req.method==="POST"&&req.headers.get("origin")!=="https://guindasilva-testes-production.up.railway.app")return reply({error:"Origem inválida"},403);
@@ -421,6 +503,7 @@ export async function twcoApi(req:Request){
  const identity=await authenticated(req);if(!identity)return reply({error:"Acesso necessário"},401);
  const unit=resolveUnit(identity,req.headers.get("X-TWCO-Unit"));if(!unit)return reply({error:"Unidade não autorizada."},403);const actor={...identity,unit};
  const authorizedResponse=await (async()=>{
+ if(path==="connections/whatsapp"||path.startsWith("connections/whatsapp/"))return await twWaRoute(req,path,actor);
  if(path==="account-password")return await changeOwnPassword(req,actor);
  if(path==="me"&&req.method==="GET")return reply({user:publicAccount(identity)});
  if(path==="master-summary"&&req.method==="GET"){if(actor.role!=="master")return reply({error:"Acesso exclusivo do Master."},403);return await masterSummary(req,actor)}
