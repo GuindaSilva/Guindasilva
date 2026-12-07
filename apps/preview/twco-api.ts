@@ -15,11 +15,14 @@ function verifyLogin(identifier,password){
 }
 const sql=new SQL(Bun.env.TWCO_DATABASE_URL||"postgres://invalid:invalid@localhost:5432/invalid",{max:3,connectionTimeout:5});
 const initial={clients:[],vehicles:[],orders:[],catalog:[],messages:[],appointments:[]};
+const units={twco:1,twi:2};
+function resolveUnit(actor,requested){if(actor.role==="master")return requested===null?"twco":Object.hasOwn(units,requested)?requested:null;return Object.hasOwn(units,actor.unit)&&(requested===null||requested===actor.unit)?actor.unit:null}
+const stateId=actor=>{if(!Object.hasOwn(units,actor.unit))throw Error("Invalid unit");return units[actor.unit]};
 const reply=(x,status=200,headers={})=>Response.json(x,{status,headers:{"Cache-Control":"no-store",...headers}});
 let init;
 async function initialize(){
  if(!Bun.env.TWCO_DATABASE_URL||!authConfigured())throw Error("Configuração indisponível");
- if(!init)init=(async()=>{await sql`CREATE TABLE IF NOT EXISTS twco_app_state (id integer PRIMARY KEY CHECK(id=1),revision integer NOT NULL DEFAULT 0,state jsonb NOT NULL,updated_at timestamptz NOT NULL DEFAULT now())`;await sql`INSERT INTO twco_app_state(id,state) VALUES(1,${JSON.stringify(initial)}::jsonb) ON CONFLICT DO NOTHING`;await sql`CREATE TABLE IF NOT EXISTS twco_team_users (id text PRIMARY KEY,name text NOT NULL,username text UNIQUE NOT NULL,email text UNIQUE NOT NULL,password_hash text NOT NULL,role text NOT NULL CHECK(role IN ('attendant','mechanic')),active boolean NOT NULL DEFAULT true,version integer NOT NULL DEFAULT 1,created_at timestamptz NOT NULL DEFAULT now())`})().catch(e=>{init=undefined;throw e});
+ if(!init)init=(async()=>{await sql`CREATE TABLE IF NOT EXISTS twco_app_state (id integer PRIMARY KEY CHECK(id=1),revision integer NOT NULL DEFAULT 0,state jsonb NOT NULL,updated_at timestamptz NOT NULL DEFAULT now())`;await sql`INSERT INTO twco_app_state(id,state) VALUES(1,${JSON.stringify(initial)}::jsonb) ON CONFLICT DO NOTHING`;await sql`CREATE TABLE IF NOT EXISTS twco_team_users (id text PRIMARY KEY,name text NOT NULL,username text UNIQUE NOT NULL,email text UNIQUE NOT NULL,password_hash text NOT NULL,role text NOT NULL CHECK(role IN ('attendant','mechanic')),active boolean NOT NULL DEFAULT true,version integer NOT NULL DEFAULT 1,created_at timestamptz NOT NULL DEFAULT now())`;await sql.begin(async tx=>{await tx`ALTER TABLE twco_app_state DROP CONSTRAINT IF EXISTS twco_app_state_id_check`;await tx`ALTER TABLE twco_app_state ADD CONSTRAINT twco_app_state_id_check CHECK(id IN (1,2))`;await tx`ALTER TABLE twco_team_users ADD COLUMN IF NOT EXISTS unit text NOT NULL DEFAULT 'twco' CHECK(unit IN ('twco','twi'))`;await tx`INSERT INTO twco_app_state(id,state) VALUES(2,${JSON.stringify(initial)}::jsonb) ON CONFLICT DO NOTHING`})})().catch(e=>{init=undefined;throw e});
  await init;
 }
 const sha=x=>createHash("sha256").update(x).digest();
@@ -29,10 +32,10 @@ const SESSION_SECONDS=30*24*60*60,SESSION_MS=SESSION_SECONDS*1000,RENEW_AFTER_MS
 const cookie=x=>"twco_session="+x+"; Path=/twco; HttpOnly; Secure; SameSite=Strict; Max-Age="+(x?String(SESSION_SECONDS):"0");
 function passwordMatches(password,hash){if(typeof password!=="string"||password.length>256||!/^([a-f0-9]{32}):([a-f0-9]{64})$/.test(hash))return false;const [salt,digest]=hash.split(":");return timingSafeEqual(scryptSync(password,Buffer.from(salt,"hex"),32,{N:16384,r:8,p:1}),Buffer.from(digest,"hex"))}
 function makePassword(password){const salt=randomBytes(16);return salt.toString("hex")+":"+scryptSync(password,salt,32,{N:16384,r:8,p:1}).toString("hex")}
-const masterAccount=()=>({id:"master",name:"Master",username:Bun.env.TWCO_ADMIN_USERNAME,email:Bun.env.TWCO_ADMIN_EMAIL,role:"master",active:true,version:1});
-function publicAccount(a){return {id:a.id,name:a.name,username:a.username,email:a.email,role:a.role,active:a.active,version:Number(a.version)}}
+const masterAccount=()=>({id:"master",name:"Master",username:Bun.env.TWCO_ADMIN_USERNAME,email:Bun.env.TWCO_ADMIN_EMAIL,role:"master",unit:"all",active:true,version:1});
+function publicAccount(a){return {id:a.id,name:a.name,username:a.username,email:a.email,role:a.role,unit:a.unit,active:a.active,version:Number(a.version)}}
 function token(a){const payload=Buffer.from(JSON.stringify({id:a.id,version:Number(a.version),exp:Date.now()+SESSION_MS,nonce:randomBytes(16).toString("hex")})).toString("base64url");return payload+"."+sig("team:"+payload)}
-async function authenticated(req){if(!authConfigured())return null;const t=req.headers.get("cookie")?.match(/(?:^|; *)twco_session=([^;]+)/)?.[1]||"",[payload,signature,extra]=t.split(".");if(!payload||!signature||extra||!equal(sig("team:"+payload),signature))return null;let x;try{x=JSON.parse(Buffer.from(payload,"base64url").toString("utf8"))}catch{return null}if(!x||typeof x.id!=="string"||!Number.isInteger(x.version)||!Number.isFinite(x.exp)||x.exp<=Date.now())return null;if(x.id==="master")return x.version===1?{...masterAccount(),sessionExp:x.exp}:null;await initialize();const [a]=await sql`SELECT id,name,username,email,role,active,version FROM twco_team_users WHERE id=${x.id}`;return a&&a.active&&Number(a.version)===x.version?{...a,sessionExp:x.exp}:null}
+async function authenticated(req){if(!authConfigured())return null;const t=req.headers.get("cookie")?.match(/(?:^|; *)twco_session=([^;]+)/)?.[1]||"",[payload,signature,extra]=t.split(".");if(!payload||!signature||extra||!equal(sig("team:"+payload),signature))return null;let x;try{x=JSON.parse(Buffer.from(payload,"base64url").toString("utf8"))}catch{return null}if(!x||typeof x.id!=="string"||!Number.isInteger(x.version)||!Number.isFinite(x.exp)||x.exp<=Date.now())return null;if(x.id==="master")return x.version===1?{...masterAccount(),sessionExp:x.exp}:null;await initialize();const [a]=await sql`SELECT id,name,username,email,role,unit,active,version FROM twco_team_users WHERE id=${x.id}`;return a&&a.active&&Number(a.version)===x.version?{...a,sessionExp:x.exp}:null}
 let failures=0,windowEnd=0;
 const plain=x=>x&&typeof x==="object"&&!Array.isArray(x);
 function validQuoteSettings(x){return plain(x)&&["company","cnpj","phone","email","address","website","payment","validity","terms","start","end"].every(k=>typeof (x[k]??"")==="string"&&(x[k]??"").length<=2000)&&(!x.logo||typeof x.logo==="string"&&x.logo.length<=500000&&/^data:image\/jpeg;base64,[A-Za-z0-9+/]+=*$/.test(x.logo)&&Number.isInteger(x.logoWidth)&&x.logoWidth>0&&x.logoWidth<=1000&&Number.isInteger(x.logoHeight)&&x.logoHeight>0&&x.logoHeight<=1000)}
@@ -116,17 +119,17 @@ async function fipeCatalog(path){
 
 async function teamRoute(req){
  await initialize();
- if(req.method==="GET"){const rows=await sql`SELECT id,name,username,email,role,active,version FROM twco_team_users ORDER BY name`;return reply({users:[masterAccount(),...rows].map(publicAccount)})}
+ if(req.method==="GET"){const rows=await sql`SELECT id,name,username,email,role,unit,active,version FROM twco_team_users ORDER BY name`;return reply({users:[masterAccount(),...rows].map(publicAccount)})}
  if(req.method!=="POST")return reply({error:"Método inválido"},405);
  const raw=await req.text();if(raw.length>8192)return reply({error:"Dados inválidos"},400);
- const x=JSON.parse(raw),name=String(x.name||"").trim(),username=String(x.username||"").trim().toLowerCase(),email=String(x.email||"").trim().toLowerCase(),role=x.role;
- if(!name||name.length>200||!/^[a-z0-9._-]{3,60}$/.test(username)||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||email.length>254||!["attendant","mechanic"].includes(role)||typeof x.active!=="boolean"||username===accountUsername||email===accountEmail)return reply({error:"Confira nome, usuário, e-mail e perfil."},400);
+ const x=JSON.parse(raw),name=String(x.name||"").trim(),username=String(x.username||"").trim().toLowerCase(),email=String(x.email||"").trim().toLowerCase(),role=x.role,unit=x.unit;
+ if(!name||name.length>200||!/^[a-z0-9._-]{3,60}$/.test(username)||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||email.length>254||!["attendant","mechanic"].includes(role)||!Object.hasOwn(units,unit)||typeof x.active!=="boolean"||username===accountUsername||email===accountEmail)return reply({error:"Confira nome, usuário, e-mail e perfil."},400);
  const password=x.password||"";if(typeof password!=="string"||password.length>128||(!x.id||password)&&password.length<10)return reply({error:"A senha deve ter entre 10 e 128 caracteres."},400);
  try{
  if(x.id){if(typeof x.id!=="string"||x.id==="master")return reply({error:"Conta Master protegida."},403);
- const hash=password?makePassword(password):null;const [u]=await sql`UPDATE twco_team_users SET name=${name},username=${username},email=${email},role=${role},active=${x.active},password_hash=COALESCE(${hash}::text,password_hash),version=version+1 WHERE id=${x.id} RETURNING id,name,username,email,role,active,version`;if(!u)return reply({error:"Usuário não encontrado."},404);return reply({user:publicAccount(u)})
+ const hash=password?makePassword(password):null;const [u]=await sql`UPDATE twco_team_users SET name=${name},username=${username},email=${email},role=${role},unit=${unit},active=${x.active},password_hash=COALESCE(${hash}::text,password_hash),version=version+1 WHERE id=${x.id} RETURNING id,name,username,email,role,unit,active,version`;if(!u)return reply({error:"Usuário não encontrado."},404);return reply({user:publicAccount(u)})
  }
- const id=randomBytes(16).toString("hex"),hash=makePassword(password);const [u]=await sql`INSERT INTO twco_team_users(id,name,username,email,password_hash,role,active) VALUES(${id},${name},${username},${email},${hash},${role},${x.active}) RETURNING id,name,username,email,role,active,version`;return reply({user:publicAccount(u)},201)
+ const id=randomBytes(16).toString("hex"),hash=makePassword(password);const [u]=await sql`INSERT INTO twco_team_users(id,name,username,email,password_hash,role,unit,active) VALUES(${id},${name},${username},${email},${hash},${role},${unit},${x.active}) RETURNING id,name,username,email,role,unit,active,version`;return reply({user:publicAccount(u)},201)
  }catch(err){if(err?.code==="23505")return reply({error:"Usuário ou e-mail já cadastrado."},409);throw err}
 }
 
@@ -182,22 +185,23 @@ function mechanicVehicleHistory(state,actor,jobId){
  return {model:v?.model||"Veículo",plate:v?.plate||"",history}
 }
 async function mechanicRoute(req,path,actor){await initialize();
- if(path==="mechanic-price"&&req.method==="GET"){const u=new URL(req.url),id=u.searchParams.get("job")||"",x={key:u.searchParams.get("key")||"",name:u.searchParams.get("name")||"",kind:u.searchParams.get("kind")||""};if(id.length>200||x.name.length>200)return reply({error:"Consulta inválida."},400);const [row]=await sql`SELECT revision,state::text AS state FROM twco_app_state WHERE id=1`;const {state}=stateResponse(row),o=state.orders.find(o=>o.id===id&&o.stage===1&&o.mechanicId===actor.id);if(!o)return reply({error:"Avaliação indisponível."},404);const p=priceSuggestion(state,o,x);return p?reply(p):reply({error:"Item não encontrado."},404)}
- if(path==="mechanic-history"&&req.method==="GET"){const id=new URL(req.url).searchParams.get("job")||"";if(!id||id.length>200)return reply({error:"Atendimento inválido."},400);const [row]=await sql`SELECT revision,state::text AS state FROM twco_app_state WHERE id=1`;const result=mechanicVehicleHistory(stateResponse(row).state,actor,id);return result?reply(result):reply({error:"Atendimento indisponível."},404)}
- if(path==="mechanic-jobs"&&req.method==="GET"){const [row]=await sql`SELECT revision,state::text AS state FROM twco_app_state WHERE id=1`;return reply(mechanicResponse(stateResponse(row).state,actor))}
+ if(path==="mechanic-price"&&req.method==="GET"){const u=new URL(req.url),id=u.searchParams.get("job")||"",x={key:u.searchParams.get("key")||"",name:u.searchParams.get("name")||"",kind:u.searchParams.get("kind")||""};if(id.length>200||x.name.length>200)return reply({error:"Consulta inválida."},400);const [row]=await sql`SELECT revision,state::text AS state FROM twco_app_state WHERE id=${stateId(actor)}`;const {state}=stateResponse(row),o=state.orders.find(o=>o.id===id&&o.stage===1&&o.mechanicId===actor.id);if(!o)return reply({error:"Avaliação indisponível."},404);const p=priceSuggestion(state,o,x);return p?reply(p):reply({error:"Item não encontrado."},404)}
+ if(path==="mechanic-history"&&req.method==="GET"){const id=new URL(req.url).searchParams.get("job")||"";if(!id||id.length>200)return reply({error:"Atendimento inválido."},400);const [row]=await sql`SELECT revision,state::text AS state FROM twco_app_state WHERE id=${stateId(actor)}`;const result=mechanicVehicleHistory(stateResponse(row).state,actor,id);return result?reply(result):reply({error:"Atendimento indisponível."},404)}
+ if(path==="mechanic-jobs"&&req.method==="GET"){const [row]=await sql`SELECT revision,state::text AS state FROM twco_app_state WHERE id=${stateId(actor)}`;return reply(mechanicResponse(stateResponse(row).state,actor))}
  if(path!=="mechanic-action"||req.method!=="POST")return reply({error:"Método inválido"},405);
  const raw=await req.text();if(raw.length>1100000)return reply({error:"Foto muito grande."},413);const x=JSON.parse(raw);
- return await sql.begin(async tx=>{const [row]=await tx`SELECT revision,state::text AS state FROM twco_app_state WHERE id=1 FOR UPDATE`;const {state}=stateResponse(row),o=state.orders.find(o=>o.id===x.id);if(!o)return reply({error:"Atendimento não encontrado."},404);const error=mechanicChange(state,o,x.action,actor,x,new Date().toISOString());if(error)return reply({error},409);if(!valid(state))return reply({error:"Dados inválidos."},400);const json=JSON.stringify(state);if(json.length>15000000)return reply({error:"Limite de armazenamento excedido."},413);await tx`UPDATE twco_app_state SET state=${json}::jsonb,revision=revision+1,updated_at=now() WHERE id=1`;return reply({ok:true,...mechanicResponse(state,actor)})})
+ return await sql.begin(async tx=>{const [row]=await tx`SELECT revision,state::text AS state FROM twco_app_state WHERE id=${stateId(actor)} FOR UPDATE`;const {state}=stateResponse(row),o=state.orders.find(o=>o.id===x.id);if(!o)return reply({error:"Atendimento não encontrado."},404);const error=mechanicChange(state,o,x.action,actor,x,new Date().toISOString());if(error)return reply({error},409);if(!valid(state))return reply({error:"Dados inválidos."},400);const json=JSON.stringify(state);if(json.length>15000000)return reply({error:"Limite de armazenamento excedido."},413);await tx`UPDATE twco_app_state SET state=${json}::jsonb,revision=revision+1,updated_at=now() WHERE id=${stateId(actor)}`;return reply({ok:true,...mechanicResponse(state,actor)})})
 }
 async function customerApproval(req){await initialize();const url=new URL(req.url),token=url.searchParams.get("token")||"";if(!/^[a-f0-9]{64}$/.test(token))return reply({error:"Link inválido."},404);
+ const needle=JSON.stringify({orders:[{approvalToken:token}]});
  const find=state=>state.orders.find(o=>o.approvalToken===token&&Date.parse(o.approvalExpiresAt)>Date.now());
  const view=(state,o)=>({demo:!!o.demoEvaluation,model:state.vehicles.find(v=>v.id===o.vehicle)?.model||"Veículo",items:o.items.map(x=>({description:x.description,quantity:x.quantity||1,cents:x.cents})),total:workflowTotal(o),approved:o.stage>=3,available:o.stage===2,contactRequested:!!o.contactRequestedAt});
- if(req.method==="GET"){const [row]=await sql`SELECT revision,state::text AS state FROM twco_app_state WHERE id=1`;const {state}=stateResponse(row),o=find(state);return o?reply(view(state,o)):reply({error:"Link indisponível ou expirado."},404)}
+ if(req.method==="GET"){const rows=await sql`SELECT id,revision,state::text AS state FROM twco_app_state WHERE state @> ${needle}::jsonb`;if(rows.length!==1)return reply({error:"Link indisponível ou expirado."},404);const [row]=rows;const {state}=stateResponse(row),o=find(state);return o?reply(view(state,o)):reply({error:"Link indisponível ou expirado."},404)}
  if(req.method!=="POST")return reply({error:"Método inválido"},405);const raw=await req.text();if(raw.length>1024)return reply({error:"Dados inválidos"},400);const x=JSON.parse(raw);
- return await sql.begin(async tx=>{const [row]=await tx`SELECT revision,state::text AS state FROM twco_app_state WHERE id=1 FOR UPDATE`;const {state}=stateResponse(row),o=find(state);if(!o)return reply({error:"Link indisponível ou expirado."},404);if(o.stage!==2)return reply(view(state,o));const now=new Date().toISOString();
+ return await sql.begin(async tx=>{const rows=await tx`SELECT id,revision,state::text AS state FROM twco_app_state WHERE state @> ${needle}::jsonb FOR UPDATE`;if(rows.length!==1)return reply({error:"Link indisponível ou expirado."},404);const [row]=rows;const {state}=stateResponse(row),o=find(state);if(!o)return reply({error:"Link indisponível ou expirado."},404);if(o.stage!==2)return reply(view(state,o));const now=new Date().toISOString();
  if(x.action==="approve"&&x.confirm===true)approveOrder(o,now,"Cliente — link de aprovação");
  else if(x.action==="contact"){if(!o.contactRequestedAt){o.contactRequestedAt=now;const v=state.vehicles.find(v=>v.id===o.vehicle),c=state.clients.find(c=>c.id===v?.client);state.messages.push({id:randomBytes(16).toString("hex"),orderId:o.id,clientId:c?.id,client:c?.name,direction:"incoming",createdAt:now,text:"Cliente solicitou conversar sobre o orçamento de "+v?.model+".",status:"Recebido pelo link de aprovação"});o.events.push({text:"Cliente solicitou atendimento",at:now})}}else return reply({error:"Ação inválida."},400);
- if(!valid(state))return reply({error:"Dados inválidos."},400);const json=JSON.stringify(state);if(json.length>15000000)return reply({error:"Limite de armazenamento excedido."},413);await tx`UPDATE twco_app_state SET state=${json}::jsonb,revision=revision+1,updated_at=now() WHERE id=1`;return reply(view(state,o))})
+ if(!valid(state))return reply({error:"Dados inválidos."},400);const json=JSON.stringify(state);if(json.length>15000000)return reply({error:"Limite de armazenamento excedido."},413);await tx`UPDATE twco_app_state SET state=${json}::jsonb,revision=revision+1,updated_at=now() WHERE id=${row.id}`;return reply(view(state,o))})
 }
 
 async function androidRelease(req,path){
@@ -244,8 +248,13 @@ function paymentChange(o,x,actor,now){
  return null
 }
 async function paymentRoute(req,actor){if(req.method!=="POST")return reply({error:"Método inválido"},405);const raw=await req.text();if(raw.length>12000)return reply({error:"Dados inválidos."},400);const x=JSON.parse(raw);if(!plain(x)||typeof x.id!=="string")return reply({error:"Atendimento inválido."},400);
- return await sql.begin(async tx=>{const [row]=await tx`SELECT revision,state::text AS state FROM twco_app_state WHERE id=1 FOR UPDATE`;const {state}=stateResponse(row),o=state.orders.find(o=>o.id===x.id);if(!o)return reply({error:"Atendimento não encontrado."},404);const error=paymentChange(o,x,actor,new Date().toISOString());if(error)return reply({error},409);if(!valid(state))return reply({error:"Pagamento inválido."},400);const json=JSON.stringify(state);if(json.length>15000000)return reply({error:"Limite de armazenamento excedido."},413);const [saved]=await tx`UPDATE twco_app_state SET state=${json}::jsonb,revision=revision+1,updated_at=now() WHERE id=1 RETURNING revision,state::text AS state`;return reply(stateResponse(saved))})
+ return await sql.begin(async tx=>{const [row]=await tx`SELECT revision,state::text AS state FROM twco_app_state WHERE id=${stateId(actor)} FOR UPDATE`;const {state}=stateResponse(row),o=state.orders.find(o=>o.id===x.id);if(!o)return reply({error:"Atendimento não encontrado."},404);const error=paymentChange(o,x,actor,new Date().toISOString());if(error)return reply({error},409);if(!valid(state))return reply({error:"Pagamento inválido."},400);const json=JSON.stringify(state);if(json.length>15000000)return reply({error:"Limite de armazenamento excedido."},413);const [saved]=await tx`UPDATE twco_app_state SET state=${json}::jsonb,revision=revision+1,updated_at=now() WHERE id=${stateId(actor)} RETURNING revision,state::text AS state`;return reply(stateResponse(saved))})
 }
+
+
+function unitDate(v){if(!v)return "";if(typeof v==="number")v=new Date(v<1e12?v*1000:v).toISOString();if(typeof v!=="string")return "";const br=v.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:\D|$)/);if(br)return br[3]+"-"+br[2].padStart(2,"0")+"-"+br[1].padStart(2,"0");if(/^\d{4}-\d{2}-\d{2}$/.test(v))return v;const d=new Date(v);return isNaN(d.getTime())?"":new Intl.DateTimeFormat("sv-SE",{timeZone:"America/Sao_Paulo",year:"numeric",month:"2-digit",day:"2-digit"}).format(d)}
+function unitMetrics(state,from,to){const within=d=>!!d&&d>=from&&d<=to;const orders=state.orders.filter(o=>within(unitDate(o.createdAt)||unitDate(o.events?.[0]?.at)));let revenue=0;for(const o of state.orders){const parts=o.paymentPlan?o.paymentPlan.parts.filter(p=>p.confirmedAt):o.stage===6?[{cents:o.paid||0,confirmedAt:o.paidAt||o.completedAt||o.events?.findLast(x=>/^pagamento registrado/i.test(x.text||""))?.at}]:[];for(const p of parts)if(within(unitDate(p.confirmedAt)))revenue+=p.cents}const customers=new Set(orders.map(o=>state.vehicles.find(v=>v.id===o.vehicle)?.client).filter(Boolean));for(const c of state.clients)if(within(unitDate(c.createdAt)))customers.add(c.id);return {revenue,vehicles:new Set(orders.map(o=>o.vehicle)).size,active:new Set(state.orders.filter(o=>o.stage<6).map(o=>o.vehicle)).size,approvals:state.orders.filter(o=>o.stage===2).length,ready:state.orders.filter(o=>o.stage===5).length,customers:customers.size,receivable:state.orders.filter(o=>[4,5].includes(o.stage)).reduce((n,o)=>n+Math.max(0,workflowTotal(o)-(o.paid||0)),0)}}
+async function masterSummary(req){await initialize();const p=new URL(req.url).searchParams,from=p.get("from")||"",to=p.get("to")||"";if(!/^\d{4}-\d{2}-\d{2}$/.test(from)||!/^\d{4}-\d{2}-\d{2}$/.test(to)||from>to)return reply({error:"Período inválido."},400);const rows=await sql`SELECT id,revision,state::text AS state FROM twco_app_state WHERE id IN (1,2) ORDER BY id`;if(rows.length!==2)throw Error("Missing unit");return reply({units:rows.map(row=>({unit:Number(row.id)===1?"twco":"twi",...unitMetrics(stateResponse(row).state,from,to)}))})}
 
 export async function twcoApi(req:Request){
  const path=new URL(req.url).pathname.slice("/twco/api/".length);
@@ -265,10 +274,12 @@ export async function twcoApi(req:Request){
   failures=0;return reply({ok:true,user:publicAccount(a)},200,{"Set-Cookie":cookie(token(a))});
  }
  if(path==="logout"&&req.method==="POST")return reply({ok:true},200,{"Set-Cookie":cookie("")});
- const actor=await authenticated(req);if(!actor)return reply({error:"Acesso necessário"},401);
+ const identity=await authenticated(req);if(!identity)return reply({error:"Acesso necessário"},401);
+ const unit=resolveUnit(identity,req.headers.get("X-TWCO-Unit"));if(!unit)return reply({error:"Unidade não autorizada."},403);const actor={...identity,unit};
  const authorizedResponse=await (async()=>{
  if(path==="account-password")return await changeOwnPassword(req,actor);
- if(path==="me"&&req.method==="GET")return reply({user:publicAccount(actor)});
+ if(path==="me"&&req.method==="GET")return reply({user:publicAccount(identity)});
+ if(path==="master-summary"&&req.method==="GET"){if(actor.role!=="master")return reply({error:"Acesso exclusivo do Master."},403);return await masterSummary(req)}
  if(path==="team"){if(actor.role!=="master")return reply({error:"Apenas o Master pode gerenciar a equipe."},403);return await teamRoute(req)}
  if(path==="mechanic-jobs"||path==="mechanic-action"||path==="mechanic-history"||path==="mechanic-price"){if(actor.role!=="mechanic")return reply({error:"Acesso exclusivo do mecânico."},403);return await mechanicRoute(req,path,actor)}
  if(actor.role==="mechanic")return reply({error:"Acesso restrito à área técnica."},403);
@@ -281,13 +292,13 @@ export async function twcoApi(req:Request){
  if(path==="model-photo"&&req.method==="GET")return await modelPhoto(new URL(req.url).searchParams.get("model")||"");
  await initialize();
  if(path==="payment")return await paymentRoute(req,actor);
- if(path==="state"&&req.method==="GET"){const [row]=await sql`SELECT revision,state::text AS state FROM twco_app_state WHERE id=1`;return reply(stateResponse(row))}
+ if(path==="state"&&req.method==="GET"){const [row]=await sql`SELECT revision,state::text AS state FROM twco_app_state WHERE id=${stateId(actor)}`;return reply(stateResponse(row))}
  if(path==="state"&&req.method==="POST"){
   if(Number(req.headers.get("content-length")||0)>15000000)return reply({error:"Limite de armazenamento excedido"},413);
   const raw=await req.text();if(raw.length>15000000)return reply({error:"Limite de armazenamento excedido"},413);
   const {revision,state}=JSON.parse(raw);if(!Number.isInteger(revision)||!valid(state))return reply({error:"Cadastro inválido"},400);
   return await sql.begin(async tx=>{
-   const [old]=await tx`SELECT revision,state::text AS state FROM twco_app_state WHERE id=1 FOR UPDATE`;
+   const [old]=await tx`SELECT revision,state::text AS state FROM twco_app_state WHERE id=${stateId(actor)} FOR UPDATE`;
    const previous=stateResponse(old);
    for(const o of state.orders.filter(o=>o.stage<6)){const prior=previous.state.orders.find(x=>x.id===o.id);if(!prior&&o.intake?.categories.includes("Outros")&&!o.intake.other?.trim())return reply({error:"Especifique o motivo em Outros."},400);if((!prior||prior.vehicle!==o.vehicle)&&state.orders.some(x=>x.id!==o.id&&x.vehicle===o.vehicle&&x.stage<6))return reply({error:"Veículo já possui atendimento aberto."},409)}
    if(actor.role!=="master"&&!isDeepStrictEqual(state.quoteSettings,previous.state.quoteSettings))return reply({error:"Configurações exclusivas do Master."},403);
@@ -296,7 +307,7 @@ export async function twcoApi(req:Request){
 
    for(const o of state.orders){if(!previous.state.orders.some(x=>x.id===o.id)&&(o.stage===6||o.paymentPlan!==undefined||(o.paid||0)!==0))return reply({error:"Registre pagamentos pela confirmação de retirada."},409)}
    for(const o of previous.state.orders){const n=state.orders.find(x=>x.id===o.id);if(n&&(!isDeepStrictEqual(o.paymentPlan,n.paymentPlan)||(o.paid||0)!==(n.paid||0)||o.paidAt!==n.paidAt||o.method!==n.method||(o.stage===5&&n.stage===6)))return reply({error:"Registre pagamentos pela confirmação de retirada."},409);if(n&&o.paymentPlan&&!isDeepStrictEqual(o.items,n.items))return reply({error:"Orçamento com pagamento iniciado não pode ser alterado."},409);if(!n||n.stage<o.stage||n.stage>o.stage+1||(o.stage===6&&!isDeepStrictEqual(n,o)))return reply({error:"Alteração de ordem finalizada ou etapa inválida"},409);if(o.stage>=2&&o.approvalToken&&!isDeepStrictEqual(o.items,n.items))return reply({error:"Orçamento emitido não pode ser alterado."},409);if(o.stage===2&&n.stage===3){n.approvedAt=new Date().toISOString();n.approvalSource="Aprovação registrada pelo atendente";delete n.mechanicId;delete n.mechanicName}}
-   const [row]=await tx`UPDATE twco_app_state SET state=${JSON.stringify(state)}::jsonb,revision=revision+1,updated_at=now() WHERE id=1 RETURNING revision,state::text AS state`;return reply(stateResponse(row));
+   const [row]=await tx`UPDATE twco_app_state SET state=${JSON.stringify(state)}::jsonb,revision=revision+1,updated_at=now() WHERE id=${stateId(actor)} RETURNING revision,state::text AS state`;return reply(stateResponse(row));
   });
  }
  return reply({error:"Rota inválida"},404);
