@@ -3,7 +3,7 @@ const err=(m)=>Object.assign(Error(m),{status:400});
 const human={id:'human',label:'Falar com atendente'};
 const invalid='Não consegui identificar essa opção. Por favor, selecione uma das opções disponíveis.';
 const handoff="Estamos te transferindo para um atendente, que dará continuidade ao seu atendimento.";
-const defaultAvailable="Perfeito! Acabei de verificar que temos a quantidade de veículos solicitada disponível para atendimento no período informado.",defaultUnavailable="Infelizmente, não temos a quantidade solicitada para esse período. Temos apenas {disponiveis} para atendimento. Você gostaria de alterar o período ou a quantidade?",defaultZero="Infelizmente, não temos nenhum veículo disponível para esse período. Você gostaria de escolher outro período de locação?",defaultUnverified="Não consegui confirmar a disponibilidade para o período solicitado no sistema.";
+const defaultAvailable="Perfeito! Acabei de verificar que temos a quantidade de veículos solicitada disponível para atendimento no período informado.",defaultUnavailable="Infelizmente, não temos a quantidade solicitada para esse período. Temos apenas {disponiveis} para atendimento. Você gostaria de alterar o período ou a quantidade?",defaultZero="Infelizmente, não temos nenhum veículo disponível para esse período. Você gostaria de escolher outro período de atendimento?",defaultUnverified="Não consegui confirmar a disponibilidade para o período solicitado no sistema.";
 const retryOptions=count=>[...(count>0?[{id:'retry_quantity',label:'Alterar quantidade'}]:[]),{id:'retry_period',label:'Alterar período'},human];
 const countText=n=>String(n)+' veículo'+(n===1?'':'s');
 const op=(id,label,next,category='',equipmentType='')=>({id,label,next,category,equipmentType});
