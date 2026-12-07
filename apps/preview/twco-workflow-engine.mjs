@@ -19,7 +19,7 @@ const op=(id,label,next,category='',equipmentType='')=>({id,label,next,category,
 const node=(id,type,title,message,extra={})=>({id,type,title,message,...extra});
 
 export const mainWorkflow={
-  "name": "Triagem inteligente · Oficina",
+  "name": "Atendimento principal",
   "definition": {
     "root": "welcome",
     "invalid": "Não consegui identificar a opção. Selecione um botão ou digite o número correspondente. Se preferir, escreva falar com atendente.",
