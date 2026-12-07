@@ -699,6 +699,7 @@ export async function advanceWorkflow(def,state,input,availability,today=brazilT
  if(n.type==='menu')return {state:s,reply:{text,options:n.options.map(o=>({id:o.id,label:o.label}))}};
  if(n.type==='quantity')return {state:s,reply:{text,options:[...quantities,{id:'other_qty',label:'Outra quantidade'},human]}};
  if(n.type==='period')return {state:s,reply:{text,calendar:true,options:choices(today)}};
+ if(n.type==='text')return {state:s,reply:{text}};
  return {state:s,reply:{text,options:[human]}};}
  if(!s.node){if(choice)s.firstMessage=choice.slice(0,1000);return enter(def.root);}
  if(choice==='human'||lower==='falar com atendente'){if(!s.category){s.category='Falar com atendente';const root=map.get(def.root);if(root)record(root,'Falar com atendente');}return humanReply();}
