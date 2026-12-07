@@ -286,6 +286,7 @@ function fiscalPack(row){return {id:row.id,kind:row.kind,status:row.status,...tr
 async function fiscalRoute(req,path,actor){
  if(!["master","attendant"].includes(actor.role))return reply({error:"Acesso restrito."},403);
  await initializeFiscal();const unit=stateId(actor);
+ if(path==="fiscal/receipts"&&req.method==="GET"){const rows=await sql`SELECT * FROM twco_fiscal_documents WHERE unit_id=${unit} AND payload->>'origin'='manual' AND (payload ? 'payment' OR payload->>'financialRequested'='true') ORDER BY created_at DESC LIMIT 1000`;return reply({documents:rows.map(fiscalPack)})}
  if(path==="fiscal"&&req.method==="GET"){const rows=await sql`SELECT * FROM twco_fiscal_documents WHERE unit_id=${unit} ORDER BY created_at DESC,id LIMIT 1000`;const [cfg]=await sql`SELECT data FROM twco_fiscal_settings WHERE unit_id=${unit}`;return reply({documents:rows.map(fiscalPack),settings:cfg?triageJson(cfg.data):{},issuerReady:false,environment:"homologacao"})}
  if(req.method!=="POST")return reply({error:"Método inválido."},405);
  const raw=await req.text();if(raw.length>100000)return reply({error:"Dados muito extensos."},413);let b;try{b=JSON.parse(raw)}catch{return reply({error:"Dados inválidos."},400)}
@@ -303,6 +304,23 @@ async function fiscalRoute(req,path,actor){
  const [catalogState]=await sql`SELECT state::text AS state FROM twco_app_state WHERE id=${unit}`;const catalog=decodeState(catalogState.state).catalog;const items=fiscalItems(Array.isArray(b.items)?b.items.map(x=>{const item=Number.isInteger(x?.catalogIndex)?catalog[x.catalogIndex]:null;if(!item||item.name!==x.description||!["Peça","Serviço"].includes(item.kind)||item.kind!==x.kind)throw Error("Item não encontrado no catálogo da unidade. Atualize a página e selecione novamente.");return {...x,description:item.name,kind:item.kind}}):b.items);
  const created=await sql.begin(tx=>fiscalInsert(tx,unit,"manual:"+b.requestId,actor,{origin:"manual",clientId,recipient,sendWhatsApp:b.sendWhatsApp===true,financialRequested:b.financialRequested===true,notes:fiscalText(b.notes,1000)},items));return reply({ok:true,created},201);
  }catch(e){return reply({error:e.message||"Dados inválidos."},400)}
+ }
+ const paymentMatch=path.match(/^fiscal\/([0-9a-f-]{36})\/payment$/i);
+ if(paymentMatch){
+ if(b?.confirm!==true||!["pix","cash","debit","credit","installments"].includes(b.method))return reply({error:"Confirme o recebimento e a forma de pagamento."},400);
+ return await sql.begin(async tx=>{
+ const [row]=await tx`SELECT * FROM twco_fiscal_documents WHERE unit_id=${unit} AND id=${paymentMatch[1]} FOR UPDATE`;
+ if(!row)return reply({error:"Documento não encontrado."},404);
+ const doc=triageJson(row.payload);
+ if(doc.origin==="payment"||doc.paymentConfirmedAt||doc.payment?.confirmedAt)return reply({ok:true,document:fiscalPack(row),alreadyPaid:true});
+ if(row.status==="cancelled"||doc.origin!=="manual"||!Number.isSafeInteger(doc.totalCents)||doc.totalCents<=0)return reply({error:"Documento indisponível para pagamento."},409);
+ const installments=b.method==="installments"?Number(b.installments):1;
+ if(!Number.isInteger(installments)||installments<1||installments>24||(b.method==="installments"&&installments<2))return reply({error:"Informe a quantidade de parcelas (2 a 24)."},400);
+ const now=new Date().toISOString();
+ const next={...doc,paymentConfirmedAt:now,payment:{confirmedAt:now,confirmedBy:actor.id,confirmedByName:actor.name,method:b.method,installments,cents:doc.totalCents,notes:fiscalText(b.notes,500)}};
+ const [saved]=await tx`UPDATE twco_fiscal_documents SET payload=${JSON.stringify(next)}::jsonb,updated_at=now() WHERE unit_id=${unit} AND id=${row.id} RETURNING *`;
+ return reply({ok:true,document:fiscalPack(saved)});
+ });
  }
  const m=path.match(/^fiscal\/([0-9a-f-]{36})\/(validate|issue)$/i);
  if(m){const [row]=await sql`SELECT * FROM twco_fiscal_documents WHERE unit_id=${unit} AND id=${m[1]}`;if(!row)return reply({error:"Documento não encontrado."},404);if(m[2]==="issue")return reply({error:"Emissão oficial bloqueada: configure certificado A1, regras fiscais e valide a integração em homologação."},409);
@@ -399,6 +417,7 @@ async function twcoWorkflowRoute(req,path,actor){
  const unit=stateId(actor);
  await initializeTriage();
  const pack=w=>({id:w.id,name:w.name,definition:typeof w.definition==="string"?JSON.parse(w.definition):w.definition,active:w.active,revision:Number(w.revision)});
+ if(path==="workflows/health"&&req.method==="GET")return reply(await twWaHealth(actor.unit));
  if(path==="workflows"&&req.method==="GET"){
   await sql.begin(async tx=>{
    const marker=await tx`INSERT INTO twco_workflow_catalog(unit_id) VALUES(${unit}) ON CONFLICT DO NOTHING RETURNING unit_id`;
@@ -479,7 +498,7 @@ function twWaGateway(session,fetcher=fetch){
  if(!res.ok)throw Object.assign(Error("Gateway recusou a operação"),{status:res.status});
  const x=await res.json();if(x?.status===false)throw Error("Operação não confirmada");return x?.data??x;
  }
- return {session:()=>call(endpoint),sessions:()=>call("/sessions"),create:name=>call("/sessions","POST",{name,sessionId:session}),start:()=>call(endpoint+"/start","POST"),qr:()=>call(endpoint+"/qr"),logout:()=>call(endpoint+"/logout","POST"),hooks:()=>call("/webhooks/"+encodeURIComponent(session)),addHook:body=>call("/webhooks/"+encodeURIComponent(session),"POST",body),send:(jid,r)=>{if(!twWaJid(jid)||typeof r?.text!=="string"||!r.text.trim())throw Error("Mensagem inválida");const p="/messages/"+encodeURIComponent(session)+"/"+encodeURIComponent(jid);const opts=r.options||[];if(opts.length&&opts.length<=10&&opts.every(o=>typeof o.id==="string"&&/^[-_a-zA-Z0-9]{1,80}$/.test(o.id)&&typeof o.label==="string"&&o.label.length<=24)){const buttons=opts.length<=3?opts.map(o=>({type:"quick_reply",id:o.id,displayText:o.label})):[{type:"single_select",title:"Escolher opção",sections:[{title:"Opções",rows:opts.map(o=>({id:o.id,title:o.label}))}]}];return call(p+"/interactive","POST",{body:r.text,buttons})}return call(p+"/send","POST",{message:{text:r.text+(opts.length?"\n\n"+opts.map((o,i)=>(i+1)+". "+o.label).join("\n"):"")}})}};
+ return {session:()=>call(endpoint),sessions:()=>call("/sessions"),create:name=>call("/sessions","POST",{name,sessionId:session}),start:()=>call(endpoint+"/start","POST"),qr:()=>call(endpoint+"/qr"),logout:()=>call(endpoint+"/logout","POST"),hooks:()=>call("/webhooks/"+encodeURIComponent(session)),addHook:body=>call("/webhooks/"+encodeURIComponent(session),"POST",body),send:async(jid,r)=>{if(!twWaJid(jid)||typeof r?.text!=="string"||!r.text.trim())throw Error("Mensagem inválida");const p="/messages/"+encodeURIComponent(session)+"/"+encodeURIComponent(jid);const opts=r.options||[];if(opts.length&&opts.length<=10&&opts.every(o=>typeof o.id==="string"&&/^[-_a-zA-Z0-9]{1,80}$/.test(o.id)&&typeof o.label==="string"&&o.label.length<=24)){const buttons=opts.length<=3?opts.map(o=>({type:"quick_reply",id:o.id,displayText:o.label})):[{type:"single_select",title:"Escolher opção",sections:[{title:"Opções",rows:opts.map(o=>({id:o.id,title:o.label}))}]}];try{return await call(p+"/interactive","POST",{body:r.text,buttons})}catch(err){if(![400,404,405,422].includes(err.status))throw err;console.warn("TWCO interactive menu rejected; using numbered text",err.status)}}return call(p+"/send","POST",{message:{text:r.text+(opts.length?"\n\n"+opts.map((o,i)=>(i+1)+". "+o.label).join("\n"):"")}})}};
 }
 function twWaStatus(s){const v=String(s?.status||s?.state||"").toLowerCase();return ["connected","open"].includes(v)?"connected":["connecting","scan_qr","qr","starting"].includes(v)?"connecting":"disconnected"}
 function twWaPhone(s){const v=String(s?.me?.id||s?.me?.jid||s?.phone||s?.phoneNumber||"").split("@")[0].split(":")[0].replace(/^\+/,"");return /^\d{8,15}$/.test(v)?"+"+v:null}
@@ -558,23 +577,34 @@ async function twWaConnected(unit){
  const all=await Promise.all(rows.map(async row=>{try{return twWaStatus(await twWaSession(row))==="connected"?row:null}catch{return null}}));return all.filter(Boolean);
 }
 async function twWaReady(unit){return (await twWaConnected(unit)).length>0}
-async function twWaActivateHooks(unit){
+const twWaHookTasks=new Map();
+async function twWaActivateHooks(unit){if(twWaHookTasks.has(unit))return twWaHookTasks.get(unit);const task=twWaEnsureHooks(unit).finally(()=>twWaHookTasks.delete(unit));twWaHookTasks.set(unit,task);return task}
+async function twWaEnsureHooks(unit){
  const rows=await twWaConnected(unit);if(!rows.length)throw Error("Conecte um WhatsApp nesta unidade antes de ativar.");
  for(const row of rows){const wa=twWaGateway(row.session_id);try{const hooks=await wa.hooks();if(!Array.isArray(hooks))throw Error("Webhook inválido");if(!hooks.some(h=>h.name==="TW System triagem"&&h.url===twWaHookURL&&h.isActive===true&&h.events?.includes("message.received")))await wa.addHook({name:"TW System triagem",url:twWaHookURL,secret:twWaHookSecret(row.session_id),events:["message.received"]});const verified=await wa.hooks();if(!Array.isArray(verified)||!verified.some(h=>h.name==="TW System triagem"&&h.url===twWaHookURL&&h.isActive===true&&h.events?.includes("message.received")))throw Error("Webhook não confirmado")}catch(e){console.warn("TWCO webhook setup failed",e.status||e.name);throw Error("O gateway não confirmou a recepção de mensagens. Tente ativar novamente.")}}
+}
+async function twWaHealth(unit){
+ const rows=await twWaConnected(unit),out=[];
+ for(const row of rows){try{const hooks=await twWaGateway(row.session_id).hooks();out.push({connected:true,webhook:Array.isArray(hooks)&&hooks.some(h=>h.name==="TW System triagem"&&h.url===twWaHookURL&&h.isActive===true&&h.events?.includes("message.received"))})}catch{out.push({connected:true,webhook:false})}}
+ await initializeTwWaQueue();const events=await sql`SELECT status,count(*)::int AS total FROM twco_wa_events WHERE unit_id=${units[unit]} GROUP BY status`;
+ const [active]=await sql`SELECT name FROM twco_workflows WHERE unit_id=${units[unit]} AND active=true LIMIT 1`;
+ return {active:active?.name||null,connections:out,events:Object.fromEntries(events.map(x=>[x.status,Number(x.total)]))};
 }
 let twWaQueueInit;
 async function initializeTwWaQueue(){await initializeTwWa();await initializeTriage();if(!twWaQueueInit)twWaQueueInit=(async()=>{
  await sql`CREATE TABLE IF NOT EXISTS twco_wa_events(session_id text NOT NULL,message_id text NOT NULL,unit_id integer NOT NULL CHECK(unit_id IN (1,2)),jid text NOT NULL,payload jsonb NOT NULL,status text NOT NULL DEFAULT 'queued',client_id text,result jsonb,created_at timestamptz NOT NULL DEFAULT now(),updated_at timestamptz NOT NULL DEFAULT now(),PRIMARY KEY(session_id,message_id))`;
  await sql`CREATE INDEX IF NOT EXISTS twco_wa_events_queue ON twco_wa_events(status,created_at)`;
  })().catch(e=>{twWaQueueInit=undefined;throw e});await twWaQueueInit}
+function twWaEventTime(v){if(typeof v==="number"||(typeof v==="string"&&/^\d{10,13}$/.test(v))){const n=Number(v);return n<1e12?n*1000:n}return Date.parse(v)}
 function twWaParseEvent(p,now=Date.now()){
- const d=p?.data||{},jid=d.key?.remoteJid,id=d.key?.id,ts=Date.parse(p?.timestamp);
+ const d=p?.data||{},jid=d.key?.remoteJid,id=d.key?.id,ts=twWaEventTime(p?.timestamp);
  if(p.event!=="message.received"||d.key?.fromMe!==false||d.isGroup||!twWaJid(jid)||typeof id!=="string"||!id||id.length>200||!Number.isFinite(ts)||Math.abs(now-ts)>300000)return null;
- const st=Number(d.messageTimestamp);if(Number.isFinite(st)&&st>0&&Math.abs(now-st*1000)>300000)return null;
- const v=d.content;let value=typeof v==="string"?v:"";const response=d.message?.interactiveResponseMessage?.nativeFlowResponseMessage?.paramsJson;
+ if(d.messageTimestamp!==undefined&&d.messageTimestamp!==null){const st=twWaEventTime(d.messageTimestamp);if(Number.isFinite(st)&&Math.abs(now-st)>300000)return null}
+ const v=d.content,m=d.message||{};let value=typeof v==="string"?v:typeof v?.text==="string"?v.text:typeof m.conversation==="string"?m.conversation:m.extendedTextMessage?.text||"";
+ const response=m.interactiveResponseMessage?.nativeFlowResponseMessage?.paramsJson||v?.nativeFlowResponseMessage?.paramsJson;
  if(typeof response==="string")try{const obj=JSON.parse(response);value=obj.id||obj.selectedRowId||value}catch{}
- value=d.selectedButtonId||d.selectedRowId||d.buttonId||d.message?.buttonsResponseMessage?.selectedButtonId||d.message?.listResponseMessage?.singleSelectReply?.selectedRowId||(typeof v==="object"&&v?(v.id||v.selectedRowId||v.selectedButtonId):"")||value;
- const supported=["TEXT","INTERACTIVE_RESPONSE","BUTTON_RESPONSE","LIST_RESPONSE"].includes(String(d.type).toUpperCase());
+ value=d.selectedButtonId||d.selectedRowId||d.buttonId||m.buttonsResponseMessage?.selectedButtonId||m.listResponseMessage?.singleSelectReply?.selectedRowId||(typeof v==="object"&&v?(v.id||v.selectedRowId||v.selectedButtonId):"")||value;
+ const supported=["TEXT","INTERACTIVE_RESPONSE","BUTTON_RESPONSE","LIST_RESPONSE","CONVERSATION","EXTENDED_TEXT","EXTENDEDTEXTMESSAGE","INTERACTIVERESPONSEMESSAGE","BUTTONSRESPONSEMESSAGE","LISTRESPONSEMESSAGE"].includes(String(d.type).toUpperCase())||!!m.conversation||!!m.extendedTextMessage?.text||!!response||!!m.buttonsResponseMessage||!!m.listResponseMessage;
  return {jid,id,input:supported&&typeof value==="string"?value.trim().slice(0,1000):"",name:typeof d.pushName==="string"?d.pushName.trim().slice(0,200):"",phone:jid.endsWith("@s.whatsapp.net")?jid.split("@")[0]:"",unsupported:!supported||typeof value!=="string"||!value.trim()};
 }
 async function twWaWebhook(req){
@@ -584,13 +614,13 @@ async function twWaWebhook(req){
  let p;try{p=JSON.parse(raw)}catch{return reply({ok:false},400)}
  if(!/^twco-(twco|twi)-[0-9a-f-]{36}$/.test(p?.sessionId||""))return reply({ok:false},401);
  const signature=req.headers.get("x-webhook-signature")||"";
- if(!/^sha256=[a-f0-9]{64}$/.test(signature)||!equal(signature,"sha256="+createHmac("sha256",twWaHookSecret(p.sessionId)).update(raw).digest("hex")))return reply({ok:false},401);
- const event=twWaParseEvent(p);if(!event)return reply({ok:true});
+ if(!/^sha256=[a-f0-9]{64}$/.test(signature)||!equal(signature,"sha256="+createHmac("sha256",twWaHookSecret(p.sessionId)).update(raw).digest("hex"))){console.warn("TWCO webhook signature rejected");return reply({ok:false},401)}
+ const event=twWaParseEvent(p);if(!event){console.log("TWCO webhook ignored: not a fresh incoming direct message");return reply({ok:true})}
  await initializeTwWaQueue();
  const [row]=await sql`SELECT * FROM twco_wa_connections WHERE session_id=${p.sessionId} AND enabled=true`;
  if(!row)return reply({ok:true});
  await sql`INSERT INTO twco_wa_events(session_id,message_id,unit_id,jid,payload) VALUES(${p.sessionId},${event.id},${row.unit_id},${event.jid},${JSON.stringify(event)}::jsonb) ON CONFLICT DO NOTHING`;
- void twWaRunQueue();return reply({ok:true});
+ console.log("TWCO webhook accepted",Number(row.unit_id),event.unsupported?"non-text":"text");void twWaRunQueue();return reply({ok:true});
 }
 async function twWaPrepare(tx,event){
  const unit=Number(event.unit_id),unitName=unit===2?"twi":"twco",payload=triageJson(event.payload),now=new Date().toISOString();
@@ -605,11 +635,12 @@ async function twWaPrepare(tx,event){
  const [prev]=await tx`SELECT * FROM twco_triage_sessions WHERE unit_id=${unit} AND client_id=${client.id} FOR UPDATE`;
  const old=prev?triageJson(prev.state):null,def=active?triageJson(active.definition):null;
  let result,summary;
- if(!active||payload.unsupported||old?.step==="human"){
+ const restart=typeof payload.input==="string"&&/^reiniciar atendimento$/i.test(payload.input.trim());
+ if(!active||payload.unsupported||(old?.step==="human"&&!restart)){
  result={state:{...(old||{}),step:"human"},handoff:true,reply:payload.unsupported&&active&&old?.step!=="human"?{text:"Recebemos sua mensagem. Nossa equipe dará continuidade ao atendimento."}:null};summary=prev?triageJson(prev.summary):{intent:"Atendimento humano",service:"",problem:payload.input||"Mensagem não textual",vehicle:""};
  }else{
  const same=prev?.workflow_id===active.id&&Number(prev.workflow_revision)===Number(active.revision);
- result=await advanceTWWorkflow(def,same?old:null,payload.input,async()=>({confirmed:false,count:0,equipment_ids:[]}),undefined,unitName);
+ result=await advanceTWWorkflow(def,same&&!restart?old:null,payload.input,async()=>({confirmed:false,count:0,equipment_ids:[]}),undefined,unitName);
  summary=summarizeTWWorkflow(def,result.state);
  }
  if(s.messages.length>=3000)throw Error("Limite de mensagens");
@@ -656,7 +687,7 @@ async function twWaRunQueue(){
  if(!row||twWaStatus(await twWaSession(row))!=="connected")throw Error("Sessão indisponível");
  await twWaGateway(row.session_id).send(event.jid,result.reply);
  }}catch(e){status="unknown";console.warn("TWCO automation send not confirmed",e.status||e.name)}
- await twWaFinish(event,result,status);
+ await twWaFinish(event,result,status);console.log("TWCO automation event processed",Number(event.unit_id),status,result.handoff?"human":"triage",result.reply?"reply":"no reply");
  }
  }catch(e){console.warn("TWCO WhatsApp queue unavailable",e.code||e.name)}finally{twWaRunning=false}
 }
@@ -677,7 +708,9 @@ async function twWaHumanSend(req,actor){
  await sql.begin(async tx=>{const [locked]=await tx`SELECT state::text AS state FROM twco_app_state WHERE id=${unit} FOR UPDATE`;const next=decodeState(locked.state);if(next.messages.length>=3000)throw Error("Limite de mensagens");next.messages.push({id:crypto.randomUUID(),clientId:client.id,client:client.name,direction:"outgoing",createdAt:new Date().toISOString(),text:b.text.trim(),status:"sent",source:"human"});await tx`UPDATE twco_app_state SET state=${JSON.stringify(next)}::jsonb,revision=revision+1,updated_at=now() WHERE id=${unit}`;});return reply({ok:true});
  }catch{return reply({error:"Envio não confirmado. Confira o WhatsApp antes de tentar novamente."},503)}
 }
-if(twWaConfigured()&&authConfigured())setInterval(()=>void twWaRunQueue(),3000);
+let twWaMaintaining=false;
+async function twWaMaintainHooks(){if(twWaMaintaining)return;twWaMaintaining=true;try{await initializeTriage();const rows=await sql`SELECT DISTINCT unit_id FROM twco_workflows WHERE active=true`;for(const row of rows){const unit=Number(row.unit_id)===2?"twi":"twco";try{if(await twWaReady(unit))await twWaActivateHooks(unit)}catch(e){console.warn("TWCO webhook maintenance unavailable",unit,e.status||e.name)}}}catch(e){console.warn("TWCO hook maintenance failed",e.code||e.name)}finally{twWaMaintaining=false}}
+if(twWaConfigured()&&authConfigured()){setInterval(()=>void twWaRunQueue(),3000);setInterval(()=>void twWaMaintainHooks(),60000);}
 
 export async function twcoApi(req:Request){
  const path=new URL(req.url).pathname.slice("/twco/api/".length);
