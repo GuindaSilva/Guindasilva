@@ -266,6 +266,7 @@ async function initializeTriage(){
  await sql`CREATE TABLE IF NOT EXISTS twco_workflows (unit_id integer NOT NULL CHECK(unit_id IN (1,2)), id uuid NOT NULL, name text NOT NULL, definition jsonb NOT NULL, active boolean NOT NULL DEFAULT false, revision integer NOT NULL DEFAULT 1, created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(unit_id,id))`;
  await sql`CREATE TABLE IF NOT EXISTS twco_workflow_catalog (unit_id integer PRIMARY KEY CHECK(unit_id IN (1,2)))`;
  await sql`CREATE TABLE IF NOT EXISTS twco_triage_upgrade (unit_id integer PRIMARY KEY CHECK(unit_id IN (1,2)))`;
+ await sql`CREATE TABLE IF NOT EXISTS twco_triage_quote_upgrade (unit_id integer PRIMARY KEY CHECK(unit_id IN (1,2)))`;
  await sql`CREATE TABLE IF NOT EXISTS twco_triage_sessions (unit_id integer NOT NULL CHECK(unit_id IN (1,2)), client_id text NOT NULL, workflow_id uuid NOT NULL, workflow_revision integer NOT NULL, state jsonb NOT NULL, summary jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(unit_id,client_id))`;
  await sql`CREATE TABLE IF NOT EXISTS twco_triage_events (unit_id integer NOT NULL CHECK(unit_id IN (1,2)), event_id text NOT NULL, client_id text NOT NULL, result jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(unit_id,event_id))`;
  })().catch(e=>{triageInit=undefined;throw e});
@@ -318,11 +319,11 @@ async function triageInbound(req,unit){
   let result;
   // Handoff is sticky: ordinary customer replies never restart a completed automation.
   if(old?.step==="human")result={state:old,handoff:true};
-  else result=await advanceTWWorkflow(def,prev?.workflow_id===active.id&&Number(prev.workflow_revision)===Number(active.revision)?old:null,body.input,async()=>({confirmed:false,count:0,equipment_ids:[]}));
+  else result=await advanceTWWorkflow(def,prev?.workflow_id===active.id&&Number(prev.workflow_revision)===Number(active.revision)?old:null,body.input,async()=>({confirmed:false,count:0,equipment_ids:[]}),undefined,unit);
   const summary=old?.step==="human"?triageJson(prev.summary):summarizeTWWorkflow(def,result.state);
   if(state.messages.length>=3000)return reply({error:"Limite de mensagens atingido."},409);
   const newAnswer=Array.isArray(result.state?.answers)?result.state.answers.find(x=>x.node===old?.node)?.answer:null;const oldAnswer=Array.isArray(old?.answers)?old.answers.find(x=>x.node===old?.node)?.answer:null;const selectedAnswer=old?.step!=="human"&&newAnswer&&newAnswer!==oldAnswer?newAnswer:null;
-  state.messages.push({id:crypto.randomUUID(),clientId:client.id,client:client.name,direction:"incoming",createdAt:now,text:selectedAnswer||body.input,status:"Recebida",source:"triage",triagePending:!result.handoff});
+  state.messages.push({id:crypto.randomUUID(),clientId:client.id,client:client.name,direction:"incoming",createdAt:now,text:selectedAnswer||body.input,status:"Recebida",source:"triage",triagePending:!result.handoff,...(result.handoff?{triageHandoff:true}:{})});
   await tx`UPDATE twco_app_state SET state=${JSON.stringify(state)}::jsonb,revision=revision+1,updated_at=now() WHERE id=${id}`;
   await tx`INSERT INTO twco_triage_sessions(unit_id,client_id,workflow_id,workflow_revision,state,summary) VALUES(${id},${client.id},${active.id},${active.revision},${JSON.stringify(result.state)}::jsonb,${JSON.stringify(summary)}::jsonb) ON CONFLICT(unit_id,client_id) DO UPDATE SET workflow_id=EXCLUDED.workflow_id,workflow_revision=EXCLUDED.workflow_revision,state=EXCLUDED.state,summary=EXCLUDED.summary,updated_at=now()`;
   const response={clientId:client.id,handoff:!!result.handoff,reply:result.reply||null};
@@ -342,6 +343,20 @@ async function twcoWorkflowRoute(req,path,actor){
    if(marker.length){const w=normalizeTWWorkflow(defaultTWWorkflow);await tx`INSERT INTO twco_workflows(unit_id,id,name,definition) VALUES(${unit},${crypto.randomUUID()},${w.name},${JSON.stringify(w.definition)}::jsonb)`}
    const upgrade=await tx`INSERT INTO twco_triage_upgrade(unit_id) VALUES(${unit}) ON CONFLICT DO NOTHING RETURNING unit_id`;
    if(upgrade.length&&!marker.length){const w=normalizeTWWorkflow(defaultTWWorkflow);const starter=await tx`UPDATE twco_workflows SET name=${w.name},definition=${JSON.stringify(w.definition)}::jsonb,revision=revision+1 WHERE unit_id=${unit} AND name='Atendimento principal' AND active=false AND revision=1 AND jsonb_array_length(definition->'nodes')=2 RETURNING id`;if(!starter.length){await tx`UPDATE twco_workflows SET name=LEFT(name,70)||' · versão anterior',active=false,revision=revision+1 WHERE unit_id=${unit} AND name=${w.name}`;await tx`INSERT INTO twco_workflows(unit_id,id,name,definition) VALUES(${unit},${crypto.randomUUID()},${w.name},${JSON.stringify(w.definition)}::jsonb)`}}
+   const quoteUpgrade=await tx`INSERT INTO twco_triage_quote_upgrade(unit_id) VALUES(${unit}) ON CONFLICT DO NOTHING RETURNING unit_id`;
+   if(quoteUpgrade.length){
+    const [current]=await tx`SELECT * FROM twco_workflows WHERE unit_id=${unit} AND name='Atendimento principal' ORDER BY created_at LIMIT 1 FOR UPDATE`;
+    if(current){
+     const def=triageJson(current.definition),template=normalizeTWWorkflow(defaultTWWorkflow).definition;
+     const welcome=def.nodes.find(n=>n.id===def.root),service=def.nodes.find(n=>n.id==="service_action"),quote=service?.options?.find(o=>o.id==="quote"),vehicle=def.nodes.find(n=>n.id==="vehicle");
+     let changed=false;
+     if(welcome&&welcome.message==="Olá! Tudo bem? Seja bem-vindo à nossa oficina. Para agilizar seu atendimento, me conte o que você precisa hoje."){welcome.message=template.nodes.find(n=>n.id==="welcome").message;changed=true}
+     if(quote?.next==="vehicle"&&vehicle?.next==="human"&&!def.nodes.some(n=>["quote_vehicle","quote_human"].includes(n.id))){
+      quote.next="quote_vehicle";def.nodes.push(...template.nodes.filter(n=>["quote_vehicle","quote_human"].includes(n.id)));changed=true
+     }
+     if(changed){const normalized=normalizeTWWorkflow({name:current.name,definition:def});await tx`UPDATE twco_workflows SET definition=${JSON.stringify(normalized.definition)}::jsonb,revision=revision+1 WHERE unit_id=${unit} AND id=${current.id}`}
+    }
+   }
   });
   const rows=await sql`SELECT * FROM twco_workflows WHERE unit_id=${unit} ORDER BY created_at,id`;
   return reply({workflows:rows.map(pack),pilot:{active:0},realSendEnabled:triageBridgeReady(actor.unit)});
@@ -365,7 +380,7 @@ async function twcoWorkflowRoute(req,path,actor){
  if(action==="simulate"){
   if(typeof body.input!=="string"||body.input.length>1000||body.state!==null&&body.state!==undefined&&(!plain(body.state)||JSON.stringify(body.state).length>20000))return reply({error:"Dados de simulação inválidos."},400);
   const state=body.state?{...body.state}:null;
-  const result=await advanceTWWorkflow(w.definition,state,body.input,async()=>({confirmed:false,count:0,equipment_ids:[],reason:"twco_schedule_not_verified"}));return reply({...result,summary:summarizeTWWorkflow(w.definition,result.state)});
+  const result=await advanceTWWorkflow(w.definition,state,body.input,async()=>({confirmed:false,count:0,equipment_ids:[],reason:"twco_schedule_not_verified"}),undefined,actor.unit);return reply({...result,summary:summarizeTWWorkflow(w.definition,result.state)});
  }
  if(action==="duplicate"){
   const [copy]=await sql`INSERT INTO twco_workflows(unit_id,id,name,definition) VALUES(${unit},${crypto.randomUUID()},${(w.name+" (cópia)").slice(0,100)},${JSON.stringify(w.definition)}::jsonb) RETURNING *`;return reply(pack(copy),201);
