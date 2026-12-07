@@ -321,7 +321,7 @@ async function triageInbound(req,unit){
   else result=await advanceTWWorkflow(def,prev?.workflow_id===active.id&&Number(prev.workflow_revision)===Number(active.revision)?old:null,body.input,async()=>({confirmed:false,count:0,equipment_ids:[]}));
   const summary=old?.step==="human"?triageJson(prev.summary):summarizeTWWorkflow(def,result.state);
   if(state.messages.length>=3000)return reply({error:"Limite de mensagens atingido."},409);
-  const selectedAnswer=Array.isArray(result.state?.answers)?result.state.answers.find(x=>x.node===old?.node)?.answer:null;
+  const newAnswer=Array.isArray(result.state?.answers)?result.state.answers.find(x=>x.node===old?.node)?.answer:null;const oldAnswer=Array.isArray(old?.answers)?old.answers.find(x=>x.node===old?.node)?.answer:null;const selectedAnswer=old?.step!=="human"&&newAnswer&&newAnswer!==oldAnswer?newAnswer:null;
   state.messages.push({id:crypto.randomUUID(),clientId:client.id,client:client.name,direction:"incoming",createdAt:now,text:selectedAnswer||body.input,status:"Recebida",source:"triage"});
   await tx`UPDATE twco_app_state SET state=${JSON.stringify(state)}::jsonb,revision=revision+1,updated_at=now() WHERE id=${id}`;
   await tx`INSERT INTO twco_triage_sessions(unit_id,client_id,workflow_id,workflow_revision,state,summary) VALUES(${id},${client.id},${active.id},${active.revision},${JSON.stringify(result.state)}::jsonb,${JSON.stringify(summary)}::jsonb) ON CONFLICT(unit_id,client_id) DO UPDATE SET workflow_id=EXCLUDED.workflow_id,workflow_revision=EXCLUDED.workflow_revision,state=EXCLUDED.state,summary=EXCLUDED.summary,updated_at=now()`;
