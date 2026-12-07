@@ -286,6 +286,7 @@ function fiscalPack(row){return {id:row.id,kind:row.kind,status:row.status,...tr
 async function fiscalRoute(req,path,actor){
  if(!["master","attendant"].includes(actor.role))return reply({error:"Acesso restrito."},403);
  await initializeFiscal();const unit=stateId(actor);
+ if(path==="fiscal/receipts"&&req.method==="GET"){const rows=await sql`SELECT * FROM twco_fiscal_documents WHERE unit_id=${unit} AND payload->>'origin'='manual' AND (payload ? 'payment' OR payload->>'financialRequested'='true') ORDER BY created_at DESC LIMIT 1000`;return reply({documents:rows.map(fiscalPack)})}
  if(path==="fiscal"&&req.method==="GET"){const rows=await sql`SELECT * FROM twco_fiscal_documents WHERE unit_id=${unit} ORDER BY created_at DESC,id LIMIT 1000`;const [cfg]=await sql`SELECT data FROM twco_fiscal_settings WHERE unit_id=${unit}`;return reply({documents:rows.map(fiscalPack),settings:cfg?triageJson(cfg.data):{},issuerReady:false,environment:"homologacao"})}
  if(req.method!=="POST")return reply({error:"Método inválido."},405);
  const raw=await req.text();if(raw.length>100000)return reply({error:"Dados muito extensos."},413);let b;try{b=JSON.parse(raw)}catch{return reply({error:"Dados inválidos."},400)}
@@ -303,6 +304,23 @@ async function fiscalRoute(req,path,actor){
  const [catalogState]=await sql`SELECT state::text AS state FROM twco_app_state WHERE id=${unit}`;const catalog=decodeState(catalogState.state).catalog;const items=fiscalItems(Array.isArray(b.items)?b.items.map(x=>{const item=Number.isInteger(x?.catalogIndex)?catalog[x.catalogIndex]:null;if(!item||item.name!==x.description||!["Peça","Serviço"].includes(item.kind)||item.kind!==x.kind)throw Error("Item não encontrado no catálogo da unidade. Atualize a página e selecione novamente.");return {...x,description:item.name,kind:item.kind}}):b.items);
  const created=await sql.begin(tx=>fiscalInsert(tx,unit,"manual:"+b.requestId,actor,{origin:"manual",clientId,recipient,sendWhatsApp:b.sendWhatsApp===true,financialRequested:b.financialRequested===true,notes:fiscalText(b.notes,1000)},items));return reply({ok:true,created},201);
  }catch(e){return reply({error:e.message||"Dados inválidos."},400)}
+ }
+ const paymentMatch=path.match(/^fiscal\/([0-9a-f-]{36})\/payment$/i);
+ if(paymentMatch){
+ if(b?.confirm!==true||!["pix","cash","debit","credit","installments"].includes(b.method))return reply({error:"Confirme o recebimento e a forma de pagamento."},400);
+ return await sql.begin(async tx=>{
+ const [row]=await tx`SELECT * FROM twco_fiscal_documents WHERE unit_id=${unit} AND id=${paymentMatch[1]} FOR UPDATE`;
+ if(!row)return reply({error:"Documento não encontrado."},404);
+ const doc=triageJson(row.payload);
+ if(doc.origin==="payment"||doc.paymentConfirmedAt||doc.payment?.confirmedAt)return reply({ok:true,document:fiscalPack(row),alreadyPaid:true});
+ if(row.status==="cancelled"||doc.origin!=="manual"||!Number.isSafeInteger(doc.totalCents)||doc.totalCents<=0)return reply({error:"Documento indisponível para pagamento."},409);
+ const installments=b.method==="installments"?Number(b.installments):1;
+ if(!Number.isInteger(installments)||installments<1||installments>24||(b.method==="installments"&&installments<2))return reply({error:"Informe a quantidade de parcelas (2 a 24)."},400);
+ const now=new Date().toISOString();
+ const next={...doc,paymentConfirmedAt:now,payment:{confirmedAt:now,confirmedBy:actor.id,confirmedByName:actor.name,method:b.method,installments,cents:doc.totalCents,notes:fiscalText(b.notes,500)}};
+ const [saved]=await tx`UPDATE twco_fiscal_documents SET payload=${JSON.stringify(next)}::jsonb,updated_at=now() WHERE unit_id=${unit} AND id=${row.id} RETURNING *`;
+ return reply({ok:true,document:fiscalPack(saved)});
+ });
  }
  const m=path.match(/^fiscal\/([0-9a-f-]{36})\/(validate|issue)$/i);
  if(m){const [row]=await sql`SELECT * FROM twco_fiscal_documents WHERE unit_id=${unit} AND id=${m[1]}`;if(!row)return reply({error:"Documento não encontrado."},404);if(m[2]==="issue")return reply({error:"Emissão oficial bloqueada: configure certificado A1, regras fiscais e valide a integração em homologação."},409);
