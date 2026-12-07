@@ -259,6 +259,16 @@ async function initializeFiscal(){await initialize();if(!fiscalInit)fiscalInit=(
  await sql`CREATE TABLE IF NOT EXISTS twco_fiscal_documents(unit_id integer NOT NULL CHECK(unit_id IN (1,2)),id uuid NOT NULL,source_key text NOT NULL,kind text NOT NULL CHECK(kind IN ('nfse','nfe','review')),status text NOT NULL DEFAULT 'draft',payload jsonb NOT NULL,created_by text NOT NULL,created_at timestamptz NOT NULL DEFAULT now(),updated_at timestamptz NOT NULL DEFAULT now(),PRIMARY KEY(unit_id,id),UNIQUE(unit_id,source_key,kind))`;
  })().catch(e=>{fiscalInit=undefined;throw e});await fiscalInit}
 const fiscalText=(x,max=200)=>typeof x==="string"?x.trim().slice(0,max):"";
+
+const fiscalAddressKeys=["cep","street","neighborhood","city","uf","number","complement"];
+function fiscalAddress(v={}){const limits={cep:9,street:200,neighborhood:120,city:120,uf:2,number:20,complement:200};const a=Object.fromEntries(fiscalAddressKeys.map(k=>[k,fiscalText(v[k],limits[k])]));const cep=a.cep.replace(/\D/g,"");if(cep.length===8)a.cep=cep.slice(0,5)+"-"+cep.slice(5);a.uf=a.uf.toUpperCase();const formatted=[[a.street,a.number].filter(Boolean).join(", "),a.neighborhood,[a.city,a.uf].filter(Boolean).join(" - "),a.cep?"CEP "+a.cep:"",a.complement].filter(Boolean).join(" · ");return {...a,address:formatted||fiscalText(v.address,1000)}}
+function fiscalRecipient(client={}){return {name:fiscalText(client.name),document:fiscalText(client.cpf||client.cnpj,30).replace(/\D/g,""),phone:fiscalText(client.phone,30),email:fiscalText(client.email),...fiscalAddress(client)}}
+async function lookupCustomerCep(req,fetcher=fetch){
+ const cep=new URL(req.url).searchParams.get("cep")||"";
+ if(!/^\d{8}$/.test(cep))return reply({error:"CEP inválido."},400);
+ try{const res=await fetcher("https://viacep.com.br/ws/"+cep+"/json/",{signal:AbortSignal.timeout(8000),redirect:"error",headers:{Accept:"application/json"}});if(!res.ok)throw Error("CEP indisponível");const d=await res.json();if(d.erro)return reply({error:"CEP não encontrado."},404);if(typeof d.localidade!=="string"||!(/^[A-Z]{2}$/.test(d.uf||"")))throw Error("Resposta inválida");return reply({cep,street:fiscalText(d.logradouro,200),neighborhood:fiscalText(d.bairro,120),city:fiscalText(d.localidade,120),uf:d.uf})}catch{return reply({error:"Consulta de CEP indisponível. Preencha o endereço manualmente."},503)}
+}
+
 function fiscalItems(items){if(!Array.isArray(items)||!items.length||items.length>100)throw Error("Informe de 1 a 100 itens.");
  return items.map(x=>{const description=fiscalText(x?.description,500),kind=x?.kind,quantity=x?.quantity,unitCents=x?.unitCents;if(!description||!["Peça","Serviço","Outro"].includes(kind)||!Number.isInteger(quantity)||quantity<1||quantity>1000||!Number.isSafeInteger(unitCents)||unitCents<0||unitCents>100000000||!Number.isSafeInteger(quantity*unitCents))throw Error("Confira descrição, tipo, quantidade e valor dos itens.");return {description,kind,quantity,unitCents,cents:quantity*unitCents}})}
 function fiscalGroups(items){const groups={nfse:[],nfe:[],review:[]};for(const x of items){groups[x.kind==="Serviço"?"nfse":x.kind==="Peça"?"nfe":"review"].push(x)}return Object.entries(groups).filter(([,rows])=>rows.length).map(([kind,rows])=>({kind,items:rows,total:rows.reduce((n,x)=>n+x.cents,0)}))}
@@ -270,7 +280,7 @@ async function fiscalFromPayment(tx,actor,state,o){
  const v=state.vehicles.find(v=>v.id===o.vehicle),client=state.clients.find(c=>c.id===v?.client);
  const items=o.items.map(x=>{const quantity=Number.isInteger(x.quantity)&&x.quantity>0?x.quantity:1;const exact=Number.isSafeInteger(x.unitCents)&&x.unitCents*quantity===x.cents;return {description:x.description,kind:["Serviço","Peça"].includes(x.kind)?x.kind:"Outro",quantity:exact?quantity:1,unitCents:exact?x.unitCents:x.cents,cents:x.cents}});
  if(!items.length)return [];
- return fiscalInsert(tx,stateId(actor),"order:"+o.id,actor,{origin:"payment",orderId:o.id,orderNumber:o.number,clientId:client?.id||null,recipient:{name:client?.name||"",document:client?.cpf||"",phone:client?.phone||""},vehicle:{model:v?.model||"",plate:v?.plate||""},paymentConfirmedAt:o.paidAt||null,sendWhatsApp:true},items);
+ return fiscalInsert(tx,stateId(actor),"order:"+o.id,actor,{origin:"payment",orderId:o.id,orderNumber:o.number,clientId:client?.id||null,recipient:fiscalRecipient(client||{}),vehicle:{model:v?.model||"",plate:v?.plate||""},paymentConfirmedAt:o.paidAt||null,sendWhatsApp:true},items);
 }
 function fiscalPack(row){return {id:row.id,kind:row.kind,status:row.status,...triageJson(row.payload),createdAt:row.created_at,updatedAt:row.updated_at}}
 async function fiscalRoute(req,path,actor){
@@ -287,8 +297,8 @@ async function fiscalRoute(req,path,actor){
  }
  if(path==="fiscal"){
  try{if(typeof b.requestId!=="string"||!(/^[0-9a-f-]{36}$/i.test(b.requestId)))throw Error("Solicitação inválida.");
- const recipient={name:fiscalText(b.recipient?.name),document:fiscalText(b.recipient?.document,30).replace(/\D/g,""),phone:fiscalText(b.recipient?.phone,30),email:fiscalText(b.recipient?.email),address:fiscalText(b.recipient?.address,500)};
- let clientId=null;if(b.clientId){const [row]=await sql`SELECT state::text AS state FROM twco_app_state WHERE id=${unit}`;const client=decodeState(row.state).clients.find(c=>c.id===b.clientId);if(!client)throw Error("Cliente não encontrado nesta unidade.");clientId=client.id;recipient.name=recipient.name||client.name;recipient.document=recipient.document||(client.cpf||"").replace(/\D/g,"");recipient.phone=recipient.phone||client.phone||""}
+ const recipient={name:fiscalText(b.recipient?.name),document:fiscalText(b.recipient?.document,30).replace(/\D/g,""),phone:fiscalText(b.recipient?.phone,30),email:fiscalText(b.recipient?.email),...fiscalAddress(b.recipient||{})};
+ let clientId=null;if(b.clientId){const [row]=await sql`SELECT state::text AS state FROM twco_app_state WHERE id=${unit}`;const client=decodeState(row.state).clients.find(c=>c.id===b.clientId);if(!client)throw Error("Cliente não encontrado nesta unidade.");clientId=client.id;recipient.name=recipient.name||client.name;recipient.document=recipient.document||(client.cpf||"").replace(/\D/g,"");recipient.phone=recipient.phone||client.phone||"";recipient.email=recipient.email||fiscalText(client.email);if(!recipient.address)Object.assign(recipient,fiscalAddress(client))}
  if(!recipient.name||recipient.document&&!/^(?:\d{11}|\d{14})$/.test(recipient.document))throw Error("Confira o destinatário e o CPF/CNPJ.");
  const [catalogState]=await sql`SELECT state::text AS state FROM twco_app_state WHERE id=${unit}`;const catalog=decodeState(catalogState.state).catalog;const items=fiscalItems(Array.isArray(b.items)?b.items.map(x=>{const item=Number.isInteger(x?.catalogIndex)?catalog[x.catalogIndex]:null;if(!item||item.name!==x.description||!["Peça","Serviço"].includes(item.kind)||item.kind!==x.kind)throw Error("Item não encontrado no catálogo da unidade. Atualize a página e selecione novamente.");return {...x,description:item.name,kind:item.kind}}):b.items);
  const created=await sql.begin(tx=>fiscalInsert(tx,unit,"manual:"+b.requestId,actor,{origin:"manual",clientId,recipient,sendWhatsApp:b.sendWhatsApp===true,financialRequested:b.financialRequested===true,notes:fiscalText(b.notes,1000)},items));return reply({ok:true,created},201);
@@ -493,7 +503,7 @@ async function twWaRoute(req,path,actor){
  if(!["master","attendant"].includes(actor.role))return reply({error:"Acesso restrito."},403);
  await initializeTwWa();const unit=stateId(actor);
  if(path==="connections/whatsapp"&&req.method==="GET"){
- const rows=await sql`SELECT * FROM twco_wa_connections WHERE unit_id=${unit} ORDER BY created_at`;
+ const rows=await sql`SELECT * FROM twco_wa_connections WHERE unit_id=${unit} AND enabled=true ORDER BY created_at`;
  return reply({configured:twWaConfigured(),connections:await Promise.all(rows.map(twWaInfo))});
  }
  if(path==="connections/whatsapp"&&req.method==="POST"){
@@ -503,7 +513,7 @@ async function twWaRoute(req,path,actor){
  const name=typeof body?.name==="string"?body.name.trim():"";if(!name||name.length>100)return reply({error:"Informe o nome da conexão."},400);
  return await sql.begin(async tx=>{
  await tx`SELECT id FROM twco_app_state WHERE id=${unit} FOR UPDATE`;
- const rows=await tx`SELECT id FROM twco_wa_connections WHERE unit_id=${unit}`;
+ const rows=await tx`SELECT id FROM twco_wa_connections WHERE unit_id=${unit} AND enabled=true`;
  if(rows.length>=10)return reply({error:"Limite de 10 conexões por unidade."},409);
  const id=crypto.randomUUID(),session="twco-"+actor.unit+"-"+id;
  const [row]=await tx`INSERT INTO twco_wa_connections(id,unit_id,name,session_id) VALUES(${id},${unit},${name},${session}) RETURNING *`;
@@ -512,7 +522,7 @@ async function twWaRoute(req,path,actor){
  }
  const m=path.match(/^connections\/whatsapp\/([0-9a-f-]{36})\/(pair|qr|disconnect)$/);if(!m)return reply({error:"Rota inválida."},404);
  const [,id,action]=m;if((action==="qr"?req.method!=="GET":req.method!=="POST"))return reply({error:"Método inválido."},405);
- const [row]=await sql`SELECT * FROM twco_wa_connections WHERE unit_id=${unit} AND id=${id}`;
+ const [row]=await sql`SELECT * FROM twco_wa_connections WHERE unit_id=${unit} AND id=${id} AND enabled=true`;
  if(!row)return reply({error:"Conexão não encontrada nesta unidade."},404);
  if(!twWaConfigured())return reply({error:"Gateway WhatsApp ainda não configurado."},503);
  try{
@@ -708,6 +718,7 @@ export async function twcoApi(req:Request){
   try{return reply({items:await fipeCatalog(path==="car-brands"?"brands":"brands/"+brand+"/models")})}
   catch{return reply({error:"Catálogo externo temporariamente indisponível"},503)}
  }
+ if(path==="cep"&&req.method==="GET")return await lookupCustomerCep(req);
  if(path==="model-photo"&&req.method==="GET")return await modelPhoto(new URL(req.url).searchParams.get("model")||"");
  await initialize();
  if(path==="fiscal"||path.startsWith("fiscal/"))return await fiscalRoute(req,path,actor);
